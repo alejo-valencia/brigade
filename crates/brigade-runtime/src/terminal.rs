@@ -12,6 +12,31 @@ pub struct ScreenFrame {
     pub cursor: Option<(u16, u16)>,
 }
 
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct InitialCursorQuery(usize);
+
+#[cfg(any(windows, test))]
+impl InitialCursorQuery {
+    fn observe(&mut self, bytes: &[u8]) -> bool {
+        const QUERY: &[u8] = b"\x1b[6n";
+        if self.0 == QUERY.len() {
+            return false;
+        }
+        for &byte in bytes {
+            if byte == QUERY[self.0] {
+                self.0 += 1;
+                if self.0 == QUERY.len() {
+                    return true;
+                }
+            } else {
+                self.0 = usize::from(byte == QUERY[0]);
+            }
+        }
+        false
+    }
+}
+
 pub struct Session {
     _mcp_config: Option<tempfile::TempPath>,
     child: Box<dyn Child + Send + Sync>,
@@ -82,12 +107,29 @@ impl Session {
         std::fs::write(startup.path().join("go"), b"")?;
         let screen = Arc::new(Mutex::new(vt100::Parser::new(dim.rows, dim.cols, 256)));
         let buf = screen.clone();
+        #[cfg(windows)]
+        let (ready, input) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
+            #[cfg(windows)]
+            let (mut query, mut startup_writer) = (InitialCursorQuery::default(), Some(writer));
             let mut chunk = [0; 8192];
             loop {
                 match reader.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(n) => buf.lock().expect("screen lock").process(&chunk[..n]),
+                    Ok(n) => {
+                        // portable-pty starts ConPTY with INHERIT_CURSOR. Answer its
+                        // initial position request before handing the keyboard to a user.
+                        #[cfg(windows)]
+                        if query.observe(&chunk[..n]) {
+                            if let Some(mut w) = startup_writer.take() {
+                                let sent = w.write_all(b"\x1b[1;1R").and_then(|()| w.flush());
+                                if ready.send(sent.map(|()| w)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        buf.lock().expect("screen lock").process(&chunk[..n]);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e)
                         if e.raw_os_error() == Some(5)
@@ -102,6 +144,19 @@ impl Session {
                 }
             }
         });
+        #[cfg(windows)]
+        let writer = match input
+            .recv_timeout(Duration::from_secs(10))
+            .context("waiting for ConPTY to request its initial cursor position")
+            .and_then(|result| result.context("respond to ConPTY's initial cursor request"))
+        {
+            Ok(writer) => writer,
+            Err(e) => {
+                tree.stop()?;
+                child.wait()?;
+                return Err(e);
+            }
+        };
         Ok(Self {
             _mcp_config: mcp_config,
             child,
@@ -119,6 +174,7 @@ impl Session {
             _startup: startup,
         })
     }
+
     pub fn contains(&self, pid: u32) -> Result<bool> {
         self.tree.contains(pid)
     }
@@ -330,5 +386,19 @@ mod os {
         pub(super) fn stop(&self) -> Result<()> {
             ok(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InitialCursorQuery;
+
+    #[test]
+    fn claims_the_initial_cursor_query_once_even_across_reads() {
+        let mut query = InitialCursorQuery::default();
+        assert!(!query.observe(b"\x1b[5n\x1b["));
+        assert!(!query.observe(b"6"));
+        assert!(query.observe(b"n\x1b[?25h"));
+        assert!(!query.observe(b"\x1b[6n"));
     }
 }

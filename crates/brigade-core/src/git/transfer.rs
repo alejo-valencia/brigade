@@ -153,6 +153,15 @@ fn require_supported_merge_policy(repo: &Path, branch: &str) -> Result<()> {
         get(&format!("branch.{branch}.mergeOptions"), "", false)? == b"\0",
         "target has branch-specific merge options that Brigade cannot enforce"
     );
+    ensure!(
+        get("core.sparseCheckout", "false", true)? == b"false\0",
+        "sparse-checkout targets are not supported; use a fully materialized checkout"
+    );
+    let entries = bytes(repo, ["ls-files", "--cached", "-t", "-z"])?;
+    ensure!(
+        !records(&entries).any(|entry| entry.starts_with(b"S ")),
+        "target index has skip-worktree entries; use a fully materialized checkout"
+    );
     Ok(())
 }
 
@@ -438,6 +447,32 @@ pub struct Promotion {
     files: Vec<(PathBuf, FileEvidence)>,
 }
 impl Promotion {
+    pub(super) fn check_untracked_collisions(&self, repo: &Path) -> Result<()> {
+        let raw = bytes(repo, ["ls-files", "--cached", "-z"])?;
+        let tracked = records(&raw)
+            .map(|p| std::str::from_utf8(p).map(Path::new))
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        for (path, _) in &self.files {
+            if tracked.contains(path.as_path()) {
+                continue;
+            }
+            for component in path.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
+                match fs::symlink_metadata(repo.join(component)) {
+                    Ok(meta) => {
+                        ensure!(tracked.contains(component) || (component!=path && meta.is_dir()&&!reparse_point(&meta)),
+                            "untracked operator path {component:?} would be overwritten; move it before retrying");
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(())
+    }
     pub(super) fn verify_for_publication(self, repo: &Path, base: &str, sha: &str) -> Result<()> {
         ensure!(
             self.commit == sha,

@@ -84,6 +84,9 @@ Brigade reports that rather than acknowledging a cancel it cannot honor.
 If a different branch is checked out when the gate finishes, switch back to
 the target and review the same submission again. Brigade will not overwrite
 ignored local files or publish bytes that differ from what the gate tested.
+If an untracked or ignored file conflicts, move it to a safe location and
+review the same submitted commit again. Sparse checkouts and targets with
+skip-worktree index entries are not eligible.
 `brigade events <task>` shows issued reviews, invalidations, gate
 attempts and results.
 

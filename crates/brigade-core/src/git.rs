@@ -297,14 +297,19 @@ pub fn fast_forward(
     sha: &str,
     stamp: &str,
     promotion: Promotion,
+    begin_publication: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     check_target_head(repo, target, start)?;
     verify_target(repo, target, stamp)?;
     clean(repo)?;
+    promotion.check_untracked_collisions(repo)?;
     promotion.verify_for_publication(repo, start, sha)?;
     check_target_head(repo, target, start)?;
     verify_target(repo, target, stamp)?;
     clean(repo)?;
+    // Everything above is preflight: objects can be imported, but neither the
+    // operator's branch nor its working files have been changed.
+    begin_publication()?;
     git(
         repo,
         &[

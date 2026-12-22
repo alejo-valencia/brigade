@@ -362,6 +362,20 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
     );
     // Reverting the gate command does not resurrect the original review.
     assert!(!merge(root, approved, sha, &first).status.success());
+    let target = root.join("alpha");
+    fs::write(target.join(".git/info/exclude"), "demo.txt\n").unwrap();
+    fs::write(target.join("demo.txt"), "my unpublished notes\n").unwrap();
+    let refusal = merge(root, approved, sha, &review(root, approved));
+    assert!(
+        !refusal.status.success()
+            && String::from_utf8_lossy(&refusal.stderr).contains("untracked operator path")
+    );
+    assert_eq!(
+        fs::read(target.join("demo.txt")).unwrap(),
+        b"my unpublished notes\n"
+    );
+    f.state(approved, "submitted", true);
+    fs::rename(target.join("demo.txt"), root.join("saved-notes.txt")).unwrap();
     let fresh = review(root, approved);
     let result = merge(root, approved, sha, &fresh);
     assert!(

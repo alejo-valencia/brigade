@@ -74,6 +74,7 @@ impl Copies {
             &sha,
             &self.stamp,
             promotion,
+            || Ok(()),
         )
     }
 }
@@ -113,7 +114,16 @@ fn only_reviewed_objects_cross_the_three_repository_boundaries() {
     .unwrap();
     assert!(!c.vault.join("config").exists() && !c.vault.join(".git").exists());
     assert!(git::git(&c.target, &["cat-file", "-e", &sha]).is_err());
-    git::fast_forward(&c.target, "main", &c.base, &sha, &c.stamp, promotion).unwrap();
+    git::fast_forward(
+        &c.target,
+        "main",
+        &c.base,
+        &sha,
+        &c.stamp,
+        promotion,
+        || Ok(()),
+    )
+    .unwrap();
     assert_eq!(git::base(&c.target, "main").unwrap(), sha);
 }
 
@@ -156,6 +166,26 @@ fn publication_preserves_ignored_operator_files() {
         b"operator draft\n"
     );
     assert_eq!(git::base(&c.target, "main").unwrap(), c.base);
+}
+
+#[test]
+fn sparse_targets_are_refused_before_work_starts() {
+    let c = Copies::new();
+    git::git(&c.target, &["config", "core.sparseCheckout", "true"]).unwrap();
+    assert!(git::verify_target(&c.target, "main", &c.stamp)
+        .unwrap_err()
+        .to_string()
+        .contains("sparse-checkout"));
+    git::git(&c.target, &["config", "--unset", "core.sparseCheckout"]).unwrap();
+    git::git(
+        &c.target,
+        &["update-index", "--skip-worktree", "feature.txt"],
+    )
+    .unwrap();
+    assert!(git::verify_target(&c.target, "main", &c.stamp)
+        .unwrap_err()
+        .to_string()
+        .contains("skip-worktree"));
 }
 
 #[test]

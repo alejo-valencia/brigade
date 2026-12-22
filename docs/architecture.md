@@ -51,7 +51,8 @@ Harnesses and project test tools are separate programs.
    holds the global host lock. Before merging, Brigade previews how the
    target would check out changed files with its own attributes and settings,
    and compares retained files with the tested bytes. A mismatch stops
-   publication. Ignored operator files are never overwritten by the merge.
+   publication. File collisions are checked before entering `publishing`,
+   and the merge itself refuses to overwrite ignored operator files.
    No push, force-merge,
    automatic rebase or conflict resolution is performed.
 5. The SQLite transaction that marks a task merged also records `task.merged`
@@ -84,7 +85,8 @@ Use a dedicated account or VM for unfamiliar repositories.
 This transfer method copies reachable base history into independent stores.
 It costs disk space and startup I/O; it is not a sparse clone. The worker's
 compressed submission is limited to 256 MiB. Use a full local repository
-without Git submodules or tracked checkout filters (including Git LFS).
+without sparse checkout, skip-worktree entries, Git submodules, or tracked
+checkout filters (including Git LFS).
 Brigade rejects repository config includes, worktree redirects and custom
 filter/merge drivers. It separately reads the operator's effective Git policy
 (including system, global, conditional and branch settings) and refuses a
@@ -97,7 +99,8 @@ arguments, not the contents of external tools, dependencies or services.
 Use `./path` to approve a program from the tested commit rather than a
 program found on `PATH`.
 
-Unix uses a private Unix-domain socket and POSIX PTYs/process groups. Windows
+Unix uses a private Unix-domain socket and POSIX PTYs. Gate teardown covers
+all process groups still in the managed terminal session. Windows
 uses a local named pipe, ConPTY, and a Job Object. A trusted Windows bootstrap
 waits for job assignment before starting the selected executable. Processes
 that leave managed containment and host crashes are outside the cancel

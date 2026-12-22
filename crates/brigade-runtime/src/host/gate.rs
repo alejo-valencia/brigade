@@ -280,23 +280,6 @@ pub(super) fn publish(
         .clone();
     let _repo = lock.lock().expect("repository publication lock");
     plan.check_target()?;
-    git::clean(&plan.target)?;
-    {
-        // Only the state transition is global. Cancel can win until this point;
-        // after it wins, no thread can approve the fast-forward.
-        let mut h = shared.lock().expect("host lock");
-        ensure!(
-            !h.closing && h.candidate(plan.task)?.0 == *plan,
-            "reviewed plan changed before publication"
-        );
-        h.db.change(
-            plan.task,
-            &[State::Submitted],
-            State::Publishing,
-            &format!("gate passed; operator PID {pid} authorized publication"),
-            None,
-        )?;
-    }
     git::fast_forward(
         &plan.target,
         &plan.branch,
@@ -304,6 +287,22 @@ pub(super) fn publish(
         &plan.commit,
         &plan.target_stamp,
         promotion,
+        || {
+            // Only the state transition is global. Cancel can win until this point;
+            // after it wins, no thread can approve the fast-forward.
+            let mut h = shared.lock().expect("host lock");
+            ensure!(
+                !h.closing && h.candidate(plan.task)?.0 == *plan,
+                "reviewed plan changed before publication"
+            );
+            h.db.change(
+                plan.task,
+                &[State::Submitted],
+                State::Publishing,
+                &format!("gate passed; operator PID {pid} authorized publication"),
+                None,
+            )
+        },
     )
 }
 
@@ -314,6 +313,13 @@ mod tests {
 
     #[test]
     fn timeout_reaps_containment_before_releasing_the_checkout() -> Result<()> {
+        assert_timeout_drains(false)
+    }
+    #[test]
+    fn timeout_also_reaps_a_job_control_group_in_the_gate_session() -> Result<()> {
+        assert_timeout_drains(true)
+    }
+    fn assert_timeout_drains(job_control: bool) -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let repo = tmp.path().join("project");
         fs::create_dir(&repo)?;
@@ -324,11 +330,47 @@ mod tests {
         let checkout = git::GateCheckout::temporary()?;
         let path = checkout.path().to_owned();
         fs::create_dir(&path)?;
-        let mut cmd = portable_pty::CommandBuilder::new("/bin/sleep");
-        cmd.arg("30");
+        let mut cmd = if job_control {
+            let mut c = portable_pty::CommandBuilder::new("/bin/bash");
+            // Normal shell job control: the background job has its own process
+            // group, but remains part of the gate's terminal session.
+            c.args([
+                "--noprofile",
+                "--norc",
+                "-c",
+                "set -m; /bin/sleep 30 & p=$!; printf '%s\\n' \"$p\" > job.pid; wait \"$p\"",
+            ]);
+            c
+        } else {
+            let mut c = portable_pty::CommandBuilder::new("/bin/sleep");
+            c.arg("30");
+            c
+        };
         cmd.cwd(&path);
         let process = Session::spawn(cmd, String::new(), None)?;
         let pid = process.pid;
+        let member = if job_control {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let job = loop {
+                if let Some(id) = fs::read_to_string(path.join("job.pid"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                {
+                    break id;
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "gate fixture did not start its background job"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            assert_eq!(unsafe { libc::getsid(job) }, pid as i32);
+            assert_eq!(unsafe { libc::getpgid(job) }, job);
+            assert_ne!(job, pid as i32);
+            Some(job)
+        } else {
+            None
+        };
         h.gates.insert(
             1,
             GateSession {
@@ -346,6 +388,13 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
+        if let Some(job) = member {
+            assert_eq!(unsafe { libc::kill(job, 0) }, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
         Ok(())
     }
 }

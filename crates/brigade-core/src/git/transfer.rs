@@ -1,18 +1,27 @@
-use super::{bytes, check_scope, clean, command, git};
+use super::{bytes, capture, check_scope, clean, command, git, run_git};
 use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
-    path::Path,
-    process::{Command, Output, Stdio},
+    path::{Component, Path, PathBuf},
 };
 
-const BASE: &str = "refs/brigade/base";
-const CANDIDATE: &str = "refs/brigade/submission";
 const MAX_SUBMISSION: u64 = 256 * 1024 * 1024;
+const MAX_DIFF: u64 = 512 * 1024;
 
-// Check the opened handle, not a pathname that can be exchanged between stat
-// and open. A non-regular upload must not block a host thread waiting for input.
+fn oid(s: &str) -> Result<()> {
+    ensure!(
+        matches!(s.len(), 40 | 64)
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "expected a full lowercase Git object ID"
+    );
+    Ok(())
+}
+
+// Inspect the open handle. An upload must not become a symlink or block a
+// receive thread on a FIFO between checking the path and reading its contents.
 fn regular_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -28,20 +37,7 @@ fn regular_file(path: &Path) -> io::Result<File> {
     }
     let file = options.open(path)?;
     let meta = file.metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if meta.file_attributes()
-            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-            != 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a file, not a reparse point",
-            ));
-        }
-    }
-    if !meta.is_file() {
+    if !meta.is_file() || reparse_point(&meta) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected a regular file",
@@ -49,68 +45,52 @@ fn regular_file(path: &Path) -> io::Result<File> {
     }
     Ok(file)
 }
-
-fn oid(s: &str) -> Result<()> {
-    ensure!(
-        matches!(s.len(), 40 | 64)
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-        "expected a full lowercase Git object ID"
-    );
-    Ok(())
+#[cfg(windows)]
+fn reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+        != 0
+}
+#[cfg(not(windows))]
+fn reparse_point(_: &fs::Metadata) -> bool {
+    false
 }
 
-fn checked(out: Output, operation: &str) -> Result<Vec<u8>> {
-    ensure!(
-        out.status.success(),
-        "{operation}: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(out.stdout)
-}
-fn feed(cmd: &mut Command, input: &[u8], out: Stdio, operation: &str) -> Result<Vec<u8>> {
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(out)
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| operation.to_owned())?;
-    let written = child
-        .stdin
-        .take()
-        .context("missing Git input pipe")?
-        .write_all(input);
-    let result = checked(child.wait_with_output()?, operation)?;
-    written?;
-    Ok(result)
-}
 fn export(repo: &Path, sha: &str, since: Option<&str>, out: &File) -> Result<()> {
     oid(sha)?;
-    let mut revisions = format!("{sha}\n");
+    let mut revisions = tempfile::tempfile()?;
+    writeln!(revisions, "{sha}")?;
     if let Some(base) = since {
         oid(base)?;
-        revisions.push_str(&format!("^{base}\n"));
+        writeln!(revisions, "^{base}")?;
     }
-    feed(
-        command(repo).args(["pack-objects", "--stdout", "--revs"]),
-        revisions.as_bytes(),
-        out.try_clone()?.into(),
-        "export Git objects",
-    )?;
-    Ok(())
-}
-pub(super) fn import_pack(repo: &Path, mut pack: File) -> Result<()> {
-    pack.rewind()?;
-    checked(
+    revisions.rewind()?;
+    run_git(
         command(repo)
-            .args(["index-pack", "--strict", "--stdin"])
-            .stdin(pack)
-            .output()?,
-        "validate and import Git objects",
-    )?;
+            .args(["pack-objects", "--stdout", "--revs"])
+            .stdin(revisions),
+        out,
+        "export Git objects",
+        since.map(|_| MAX_SUBMISSION),
+    )
+}
+fn unpack(repo: &Path, mut pack: File, limit: Option<u64>) -> Result<()> {
+    pack.rewind()?;
+    let mut cmd = command(repo);
+    cmd.args(["index-pack", "--strict", "--stdin"]);
+    if let Some(limit) = limit {
+        ensure!(
+            (1..=limit).contains(&pack.metadata()?.len()),
+            "expected a nonempty submission pack no larger than 256 MiB"
+        );
+        cmd.arg(format!("--max-input-size={limit}"));
+    }
+    capture(cmd.stdin(pack), "validate and import Git objects", 1024)?;
     Ok(())
 }
-
+pub(super) fn import_pack(repo: &Path, pack: File) -> Result<()> {
+    unpack(repo, pack, None)
+}
 fn init(dest: &Path, sha: &str, bare: bool) -> Result<()> {
     oid(sha)?;
     fs::create_dir_all(dest.parent().context("missing repository parent")?)?;
@@ -129,22 +109,51 @@ fn init(dest: &Path, sha: &str, bare: bool) -> Result<()> {
     Ok(())
 }
 
-// Hash the effective repository configuration and its local attributes without
-// storing or displaying config values (a remote URL can contain credentials).
-fn target_stamp(repo: &Path) -> Result<String> {
-    let mut config = bytes(repo, ["config", "--includes", "--null", "--list"])?;
-    for entry in config.split(|b| *b == 0) {
-        let key = entry.split(|b| *b == b'\n').next().unwrap_or_default();
-        let key = String::from_utf8_lossy(key).to_ascii_lowercase();
-        ensure!(
-            !(key.starts_with("filter.")
+fn target_stamp(repo: &Path, branch: &str) -> Result<String> {
+    // Do not load include targets, even to compute their fingerprint. Do not
+    // persist configuration values: a remote URL may contain credentials.
+    let listing = bytes(
+        repo,
+        [
+            "config",
+            "--show-scope",
+            "--no-includes",
+            "--null",
+            "--list",
+        ],
+    )?;
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(repo.canonicalize()?, branch))?);
+    let mut fields = records(&listing);
+    while let Some(scope) = fields.next() {
+        let entry = fields
+            .next()
+            .context("malformed scoped Git configuration")?;
+        if !matches!(scope, b"local" | b"worktree") {
+            continue;
+        }
+        let mut parts = entry.splitn(2, |b| *b == b'\n');
+        let key = String::from_utf8_lossy(parts.next().unwrap_or_default()).to_ascii_lowercase();
+        let value = parts.next().unwrap_or_default();
+        let external = key == "include.path"
+            || key.starts_with("includeif.")
+            || key == "core.worktree"
+            || (key.starts_with("gpg.") && key.ends_with("program"))
+            || (key.starts_with("filter.")
                 && [".process", ".smudge", ".clean"]
                     .iter()
-                    .any(|s| key.ends_with(s))),
-            "repository-local executable checkout filters are not supported by the merge gate"
-        );
+                    .any(|s| key.ends_with(s)))
+            || (key.starts_with("merge.") && key.ends_with(".driver"))
+            || (key == "merge.verifysignatures"
+                && ![b"false".as_slice(), b"off", b"no", b"0"]
+                    .iter()
+                    .any(|v| value.eq_ignore_ascii_case(v)));
+        ensure!(!external,"target uses an unsupported Git include, checkout/merge driver, signature program, or worktree override; use a standard independent checkout");
+        hash.update(scope);
+        hash.update([0]);
+        hash.update(entry);
+        hash.update([0]);
     }
-    config.push(0);
     let attrs = git(
         repo,
         &[
@@ -156,44 +165,73 @@ fn target_stamp(repo: &Path) -> Result<String> {
     )?;
     match regular_file(Path::new(&attrs)) {
         Ok(f) => {
-            config.push(1);
-            let n = f.take(1024 * 1024 + 1).read_to_end(&mut config)?;
+            hash.update([1]);
+            let n = io::copy(&mut f.take(1024 * 1024 + 1), &mut hash)?;
             ensure!(n <= 1024 * 1024, "info/attributes exceeds 1 MiB");
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => config.push(0),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => hash.update([0]),
         Err(e) => return Err(e.into()),
     }
-    let hash = feed(
-        command(repo).args(["hash-object", "--stdin", "--no-filters"]),
-        &config,
-        Stdio::piped(),
-        "fingerprint target Git settings",
-    )?;
-    Ok(String::from_utf8(hash)?.trim_end().to_owned())
+    Ok(format!("{:x}", hash.finalize()))
 }
-pub fn verify_target(repo: &Path, vault: &Path) -> Result<()> {
-    let mut stamp = String::new();
-    regular_file(&vault.join("brigade-source-stamp"))
-        .context("missing isolated submission metadata; start a new task and retain the old checkout for inspection")?
-        .take(65).read_to_string(&mut stamp)?;
-    oid(&stamp)?;
-    ensure!(target_stamp(repo)? == stamp,
-        "target Git settings or local attributes changed since this task started; inspect the repository and re-plan");
+pub fn verify_target(repo: &Path, branch: &str, expected: &str) -> Result<()> {
+    ensure!(target_stamp(repo,branch)?==expected,"target Git settings, path, branch or local attributes changed since this task started; inspect and re-plan");
     Ok(())
 }
 
-/// The worker and the review store each receive a complete copy of only the
-/// assigned history: no local clone optimizations, remotes, or shared .git.
-pub fn prepare_task(repo: &Path, dest: &Path, vault: &Path, task: i64, base: &str) -> Result<()> {
-    let stamp = target_stamp(repo)?;
-    init(vault, base, true)?;
+fn check_materializable(repo: &Path) -> Result<()> {
+    let entries = bytes(repo, ["ls-files", "--stage", "-z"])?;
+    let mut paths = tempfile::tempfile()?;
+    for entry in records(&entries) {
+        ensure!(
+            !entry.starts_with(b"160000 "),
+            "isolated checkouts do not support Git submodules"
+        );
+        let tab = entry
+            .iter()
+            .position(|b| *b == b'\t')
+            .context("invalid Git index entry")?;
+        paths.write_all(&entry[tab + 1..])?;
+        paths.write_all(&[0])?;
+    }
+    paths.rewind()?;
+    let attrs = capture(
+        command(repo)
+            .args(["check-attr", "--cached", "--stdin", "-z", "filter"])
+            .stdin(paths),
+        "inspect committed checkout attributes",
+        64 * 1024 * 1024,
+    )?;
+    let mut fields = records(&attrs);
+    while fields.next().is_some() {
+        ensure!(
+            fields.next() == Some(b"filter".as_slice()),
+            "invalid Git attribute response"
+        );
+        ensure!(
+            matches!(fields.next(), Some(b"unspecified" | b"unset")),
+            "tracked files require a Git checkout filter; external content is not supported"
+        );
+    }
+    Ok(())
+}
+
+pub fn prepare_task(
+    repo: &Path,
+    dest: &Path,
+    store: &Path,
+    task: i64,
+    branch: &str,
+    base: &str,
+) -> Result<String> {
+    let stamp = target_stamp(repo, branch)?;
     init(dest, base, false)?;
-    let pack = tempfile::tempfile()?;
-    export(repo, base, None, &pack)?;
-    import_pack(vault, pack.try_clone()?)?;
-    import_pack(dest, pack)?;
-    git(vault, &["update-ref", BASE, base])?;
-    fs::write(vault.join("brigade-source-stamp"), stamp)?;
+    fs::create_dir_all(store.parent().context("missing snapshot parent")?)?;
+    fs::create_dir(store).context("create a new object snapshot")?;
+    let seed = tempfile::NamedTempFile::new_in(store)?;
+    export(repo, base, None, seed.as_file())?;
+    import_pack(dest, seed.reopen()?)?;
+    seed.persist_noclobber(store.join("base.pack"))?;
     git(dest, &["config", "--local", "user.name", "Brigade worker"])?;
     git(
         dest,
@@ -209,10 +247,12 @@ pub fn prepare_task(repo: &Path, dest: &Path, vault: &Path, task: i64, base: &st
             base,
         ],
     )?;
-    Ok(())
+    check_materializable(dest)?;
+    Ok(stamp)
 }
 
-/// Called by the MCP bridge inside the worker's run, not by the daemon.
+/// Only the MCP bridge, running with agent authority, invokes Git in the
+/// mutable worker checkout. The daemon accepts objects, never that repo's refs or config.
 pub fn export_submission(worker: &Path, base: &str, file: &File) -> Result<String> {
     clean(worker)?;
     let sha = git(worker, &["rev-parse", "--verify", "HEAD^{commit}"])?;
@@ -225,112 +265,219 @@ pub fn export_submission(worker: &Path, base: &str, file: &File) -> Result<Strin
     Ok(sha)
 }
 
+// Only pack files survive between operations. Never open the persisted
+// snapshot as a Git repo: data on disk cannot contribute Git configuration.
+struct Scratch {
+    _temp: tempfile::TempDir,
+    repo: PathBuf,
+}
+impl Scratch {
+    fn new(store: &Path, base: &str) -> Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("objects.git");
+        init(&repo, base, true)?;
+        import_pack(
+            &repo,
+            regular_file(&store.join("base.pack"))
+                .context("missing isolated base pack; create a new task for legacy submissions")?,
+        )?;
+        ensure!(
+            git(&repo, &["cat-file", "-t", base])? == "commit",
+            "invalid base snapshot"
+        );
+        Ok(Self { _temp: temp, repo })
+    }
+    fn add(&self, pack: File, base: &str, sha: &str, scope: &str) -> Result<()> {
+        oid(sha)?;
+        unpack(&self.repo, pack, Some(MAX_SUBMISSION))?;
+        ensure!(
+            git(&self.repo, &["cat-file", "-t", sha])? == "commit",
+            "submission is not a commit"
+        );
+        check_scope(&self.repo, base, sha, scope)
+    }
+    fn submitted(store: &Path, base: &str, sha: &str, scope: &str) -> Result<Self> {
+        let scratch = Self::new(store, base)?;
+        scratch.add(
+            regular_file(&store.join("submitted.pack"))?,
+            base,
+            sha,
+            scope,
+        )?;
+        Ok(scratch)
+    }
+}
 pub fn accept_submission(
-    vault: &Path,
+    store: &Path,
     upload: &Path,
     base: &str,
     sha: &str,
     scope: &str,
 ) -> Result<()> {
-    oid(base)?;
-    oid(sha)?;
+    let scratch = Scratch::new(store, base)?;
+    scratch.add(regular_file(upload)?, base, sha, scope)?;
+    // Strip unrelated objects before sealing the submitted delta.
+    let sealed = tempfile::NamedTempFile::new_in(store)?;
+    export(&scratch.repo, sha, Some(base), sealed.as_file())?;
     ensure!(
-        git(vault, &["rev-parse", "--verify", BASE])? == base,
-        "review base does not match the task"
+        sealed.as_file().metadata()?.len() <= MAX_SUBMISSION,
+        "canonical submission exceeds 256 MiB"
     );
-    let file = regular_file(upload)?;
-    let len = file.metadata()?.len();
-    ensure!(
-        (1..=MAX_SUBMISSION).contains(&len),
-        "expected a regular submission pack of at most 256 MiB"
-    );
-    let mut sealed = tempfile::tempfile()?;
-    let n = std::io::copy(&mut file.take(MAX_SUBMISSION + 1), &mut sealed)?;
-    ensure!(n == len, "submission changed during transfer");
-    import_pack(vault, sealed)?;
-    ensure!(
-        git(vault, &["cat-file", "-t", sha])? == "commit",
-        "submission is not a commit"
-    );
-    check_scope(vault, base, sha, scope)?;
-    git(vault, &["update-ref", CANDIDATE, sha])?;
+    sealed.persist(store.join("submitted.pack"))?;
     Ok(())
 }
 
-pub fn verify_snapshot(vault: &Path, base: &str, sha: &str, scope: &str) -> Result<()> {
-    oid(sha)?;
-    ensure!(
-        git(vault, &["rev-parse", "--verify", CANDIDATE])? == sha,
-        "reviewed submission changed"
-    );
-    check_scope(vault, base, sha, scope)
-}
-pub fn prepare_merge_pack(vault: &Path, base: &str, sha: &str) -> Result<File> {
-    // Re-export only the approved history. Never import a worker-supplied pack
-    // (which can contain unrelated objects) directly into the operator's repo.
-    let pack = tempfile::tempfile()?;
-    export(vault, sha, Some(base), &pack)?;
-    Ok(pack)
+pub fn verify_snapshot(
+    store: &Path,
+    base: &str,
+    sha: &str,
+    scope: &str,
+    diff: bool,
+) -> Result<Option<String>> {
+    let scratch = Scratch::submitted(store, base, sha, scope)?;
+    if !diff {
+        return Ok(None);
+    }
+    let raw = capture(
+        command(&scratch.repo).args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--text",
+            base,
+            sha,
+            "--",
+        ]),
+        "render reviewed diff (split larger changes)",
+        MAX_DIFF,
+    )?;
+    let mut safe = String::new();
+    for chunk in raw.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c == '\\' {
+                safe.push_str("\\\\");
+            } else if c != '\n'
+                && (c.is_control()
+                    || matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+            {
+                safe.extend(c.escape_default());
+            } else {
+                safe.push(c);
+            }
+        }
+        for b in chunk.invalid() {
+            safe.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    Ok(Some(safe))
 }
 
-pub fn test_commit(vault: &Path, sha: &str, check: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+fn records(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
+    buf.split(|b| *b == 0).filter(|part| !part.is_empty())
+}
+
+#[derive(PartialEq)]
+enum FileEvidence {
+    Link(PathBuf),
+    File { digest: [u8; 32], executable: bool },
+}
+fn evidence(root: &Path, path: &Path) -> Result<FileEvidence> {
+    for parent in path.ancestors().skip(1) {
+        let m = fs::symlink_metadata(root.join(parent))?;
+        ensure!(
+            m.is_dir() && !reparse_point(&m),
+            "gate replaced a tracked directory"
+        );
+    }
+    let path = root.join(path);
+    if fs::symlink_metadata(&path)?.is_symlink() {
+        return Ok(FileEvidence::Link(fs::read_link(path)?));
+    }
+    let mut file = regular_file(&path)?;
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        file.metadata()?.permissions().mode() & 0o100 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = false;
+    let mut h = Sha256::new();
+    io::copy(&mut file, &mut h)?;
+    Ok(FileEvidence::File {
+        digest: h.finalize().into(),
+        executable,
+    })
+}
+fn tracked_files(repo: &Path, sha: &str, checkout: &Path) -> Result<Vec<(PathBuf, FileEvidence)>> {
+    let tree = bytes(repo, ["ls-tree", "-r", "-z", sha])?;
+    records(&tree)
+        .map(|entry| {
+            let tab = entry
+                .iter()
+                .position(|b| *b == b'\t')
+                .context("invalid Git tree entry")?;
+            ensure!(
+                !entry.starts_with(b"160000 "),
+                "isolated gates do not support Git submodules"
+            );
+            let name = std::str::from_utf8(&entry[tab + 1..]).context("non-UTF-8 tracked path")?;
+            let path = PathBuf::from(name);
+            ensure!(
+                !name.contains('\\')
+                    && path.components().all(|c| matches!(c, Component::Normal(_))),
+                "nonportable tracked path"
+            );
+            let state = evidence(checkout, &path)?;
+            Ok((path, state))
+        })
+        .collect()
+}
+
+/// Prepare the promotion pack and manifest before handing control to the gate.
+/// After executing test code, no Git process reads the gate's metadata or attributes.
+pub fn test_commit(
+    store: &Path,
+    base: &str,
+    sha: &str,
+    scope: &str,
+    check: impl FnOnce(&Path) -> Result<()>,
+) -> Result<File> {
     let tmp = tempfile::tempdir()?;
     let checkout = tmp.path().join("gate");
     init(&checkout, sha, false)?;
-    let pack = tempfile::tempfile()?;
-    export(vault, sha, None, &pack)?;
-    import_pack(&checkout, pack)?;
-    git(&checkout, &["checkout", "--quiet", "--detach", sha])?;
-    let index = tmp.path().join("verify.index");
-    let verifier = || {
-        let mut cmd = command(vault);
-        cmd.arg("--work-tree")
-            .arg(dunce::simplified(&checkout))
-            .env("GIT_INDEX_FILE", &index);
-        cmd
+    let promotion = tempfile::tempfile()?;
+    let files = {
+        let scratch = Scratch::submitted(store, base, sha, scope)?;
+        let full = tempfile::tempfile()?;
+        export(&scratch.repo, sha, None, &full)?;
+        import_pack(&checkout, full)?;
+        git(&checkout, &["checkout", "--quiet", "--detach", sha])?;
+        check_materializable(&checkout)?;
+        export(&scratch.repo, sha, Some(base), &promotion)?;
+        tracked_files(&scratch.repo, sha, &checkout)?
     };
-    checked(
-        verifier().args(["read-tree", sha]).output()?,
-        "prepare independent verification index",
-    )?;
-    let staged = checked(
-        verifier().args(["ls-files", "--stage", "-z"]).output()?,
-        "read approved tree modes",
-    )?;
-    ensure!(
-        !staged
-            .split(|b| *b == 0)
-            .any(|entry| entry.starts_with(b"160000 ")),
-        "isolated gates do not support Git submodules; use a repository without gitlinks"
-    );
     check(&checkout)?;
-    // After executing test code, use only the daemon's Git configuration and
-    // index. Do not invoke Git with the gate's mutable .git directory.
     let gitdir = checkout.join(".git");
+    let m = fs::symlink_metadata(&gitdir)?;
     ensure!(
-        fs::symlink_metadata(&gitdir)?.is_dir(),
+        m.is_dir() && !reparse_point(&m),
         "gate replaced its repository metadata"
     );
-    let head = gitdir.join("HEAD");
-    let mut head_bytes = Vec::new();
-    regular_file(&head)?.take(67).read_to_end(&mut head_bytes)?;
+    let mut head = Vec::new();
+    regular_file(&gitdir.join("HEAD"))?
+        .take(67)
+        .read_to_end(&mut head)?;
     ensure!(
-        head_bytes.strip_suffix(b"\n") == Some(sha.as_bytes()),
+        head.strip_suffix(b"\n") == Some(sha.as_bytes()),
         "gate moved the tested HEAD"
     );
-    checked(
-        verifier()
-            .args([
-                "diff",
-                "--quiet",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--ignore-submodules=all",
-                sha,
-                "--",
-            ])
-            .output()?,
-        "gate modified tracked files",
-    )?;
-    Ok(())
+    for (path, expected) in files {
+        ensure!(
+            evidence(&checkout, &path).with_context(|| format!("verify tracked file {path:?}"))?
+                == expected,
+            "gate modified tracked files: {path:?}"
+        );
+    }
+    Ok(promotion)
 }

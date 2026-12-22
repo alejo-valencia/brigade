@@ -1,14 +1,16 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::{
     ffi::OsStr,
+    fs::File,
+    io::{Read, Seek},
     path::Path,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 mod transfer;
 pub use transfer::{
-    accept_submission, export_submission, prepare_merge_pack, prepare_task, test_commit,
-    verify_snapshot, verify_target,
+    accept_submission, export_submission, prepare_task, test_commit, verify_snapshot, verify_target,
 };
 
 pub const NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -51,8 +53,6 @@ fn command(dir: &Path) -> Command {
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
             "commit.gpgSign=false",
         ]);
     cmd.env("GIT_TERMINAL_PROMPT", "0")
@@ -75,15 +75,68 @@ fn command(dir: &Path) -> Command {
     cmd
 }
 
+fn run_git(cmd: &mut Command, out: &File, operation: &str, limit: Option<u64>) -> Result<()> {
+    let hooks = tempfile::tempdir()?;
+    let mut err = tempfile::tempfile()?;
+    let mut child = cmd
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", dunce::simplified(hooks.path()))
+        .stdout(out.try_clone()?)
+        .stderr(err.try_clone()?)
+        .spawn()
+        .with_context(|| format!("launch Git: {operation}"))?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Some(max) = limit {
+            if out.metadata()?.len() > max {
+                child.kill()?;
+                child.wait()?;
+                bail!("{operation}: output exceeds {max} bytes");
+            }
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            bail!("{operation}: Git timed out after 120 seconds")
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    if let Some(max) = limit {
+        ensure!(
+            out.metadata()?.len() <= max,
+            "{operation}: output exceeds {max} bytes"
+        );
+    }
+    if !status.success() {
+        err.rewind()?;
+        let mut msg = Vec::new();
+        err.take(8192).read_to_end(&mut msg)?;
+        bail!(
+            "{operation} ({status}): {}",
+            String::from_utf8_lossy(&msg).trim()
+        )
+    }
+    Ok(())
+}
+
+fn capture(cmd: &mut Command, operation: &str, limit: u64) -> Result<Vec<u8>> {
+    let mut file = tempfile::tempfile()?;
+    run_git(cmd, &file, operation, Some(limit))?;
+    file.rewind()?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    Ok(data)
+}
 fn bytes(dir: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
-    let out = command(dir).args(args).output().context("launch git")?;
-    ensure!(
-        out.status.success(),
-        "git in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(out.stdout)
+    capture(
+        command(dir).args(args),
+        &format!("git in {}", dir.display()),
+        64 * 1024 * 1024,
+    )
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -228,8 +281,12 @@ pub fn fast_forward(
     target: &str,
     start: &str,
     sha: &str,
+    stamp: &str,
     pack: std::fs::File,
 ) -> Result<()> {
+    verify_target(repo, target, stamp)?;
+    transfer::import_pack(repo, pack)?;
+    verify_target(repo, target, stamp)?;
     ensure!(
         branch(repo)? == target,
         "check out the target branch {target} first"
@@ -239,8 +296,16 @@ pub fn fast_forward(
         "target moved; create a new task against the new base"
     );
     clean(repo)?;
-    transfer::import_pack(repo, pack)?;
-    git(repo, &["merge", "--ff-only", "--no-edit", sha])?;
+    git(
+        repo,
+        &[
+            "merge",
+            "--ff-only",
+            "--no-edit",
+            "--no-verify-signatures",
+            sha,
+        ],
+    )?;
     if git(repo, &["rev-parse", "HEAD"])? != sha {
         bail!("target changed concurrently; inspect the repository before retrying");
     }

@@ -268,6 +268,7 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
     assert_ne!(sha, original);
     let first = review(root, approved);
     assert_eq!(first["commit"], sha);
+    assert!(Path::new(first["executable"]["path"].as_str().unwrap()).is_absolute());
     assert_eq!(
         first["gate"],
         serde_json::json!(["git", "show", "--check", "--oneline", "HEAD"])
@@ -500,6 +501,56 @@ fn slow_gate_fixture() {
         .unwrap();
     fs::write(marker, "running").unwrap();
     thread::sleep(Duration::from_secs(12));
+}
+
+#[test]
+fn concurrent_approvals_for_one_base_publish_only_one_commit() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let mut plans = Vec::new();
+    for title in [
+        "First independently reviewed change",
+        "Second independently reviewed change",
+    ] {
+        let id = ok(root, &["add", "alpha-dev", title, "--scope", "demo.txt"])["id"]
+            .as_i64()
+            .unwrap();
+        ok(root, &["start", &id.to_string()]);
+        assert!(cli(root, &["attach", &id.to_string(), "--line", "finish"])
+            .status
+            .success());
+        f.state(id, "submitted", true);
+        plans.push((id, review(root, id)));
+    }
+    assert_eq!(plans[0].1["base"], plans[1].1["base"]);
+    assert_ne!(plans[0].1["commit"], plans[1].1["commit"]);
+    let winners = thread::scope(|scope| {
+        let merges = plans
+            .iter()
+            .map(|(id, plan)| {
+                scope.spawn(move || {
+                    let sha = plan["commit"].as_str().unwrap();
+                    let result = merge(root, *id, sha, plan);
+                    if result.status.success() {
+                        Some(sha)
+                    } else {
+                        assert!(
+                            String::from_utf8_lossy(&result.stderr).contains("target moved"),
+                            "{}",
+                            String::from_utf8_lossy(&result.stderr)
+                        );
+                        None
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        merges
+            .into_iter()
+            .filter_map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(winners.len(), 1);
+    assert_eq!(git::base(&root.join("alpha"), "main").unwrap(), winners[0]);
 }
 
 #[test]

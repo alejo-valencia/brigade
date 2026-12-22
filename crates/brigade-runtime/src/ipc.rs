@@ -51,6 +51,8 @@ pub enum Request {
     },
     Review {
         task: i64,
+        #[serde(default)]
+        diff: bool,
     },
     Merge {
         task: i64,

@@ -7,17 +7,23 @@ struct Copies {
     worker: PathBuf,
     vault: PathBuf,
     base: String,
+    stamp: String,
 }
 impl Copies {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("owner repo");
         let worker = tmp.path().join("worker checkout");
-        let vault = tmp.path().join("review.git");
+        let vault = tmp.path().join("snapshot data");
         fs::create_dir(&target).unwrap();
         git::git(&target, &["init", "-b", "main"]).unwrap();
         fs::write(target.join("feature.txt"), "initial\n").unwrap();
-        git::config_commit(&target, &["feature.txt"], "seed").unwrap();
+        fs::write(
+            target.join(".gitattributes"),
+            "feature.txt -diff text eol=crlf\n",
+        )
+        .unwrap();
+        git::config_commit(&target, &["feature.txt", ".gitattributes"], "seed").unwrap();
         git::git(
             &target,
             &[
@@ -30,13 +36,14 @@ impl Copies {
         .unwrap();
         git::git(&target, &["config", "brigade.marker", "owner"]).unwrap();
         let base = git::base(&target, "main").unwrap();
-        git::prepare_task(&target, &worker, &vault, 9, &base).unwrap();
+        let stamp = git::prepare_task(&target, &worker, &vault, 9, "main", &base).unwrap();
         Self {
             _tmp: tmp,
             target,
             worker,
             vault,
             base,
+            stamp,
         }
     }
     fn candidate(&self) -> (String, tempfile::NamedTempFile) {
@@ -66,9 +73,13 @@ fn only_reviewed_objects_cross_the_three_repository_boundaries() {
     fs::write(&corrupt, "not a Git pack").unwrap();
     assert!(git::accept_submission(&c.vault, &corrupt, &c.base, &sha, "feature.txt").is_err());
     assert!(git::accept_submission(&c.vault, pack.path(), &c.base, &sha, "other.txt").is_err());
-    assert!(git::verify_snapshot(&c.vault, &c.base, &sha, ".").is_err());
+    assert!(git::verify_snapshot(&c.vault, &c.base, &sha, ".", false).is_err());
     git::accept_submission(&c.vault, pack.path(), &c.base, &sha, "feature.txt").unwrap();
-    git::test_commit(&c.vault, &sha, |gate| {
+    let preview = git::verify_snapshot(&c.vault, &c.base, &sha, "feature.txt", true)
+        .unwrap()
+        .unwrap();
+    assert!(preview.contains("+candidate"));
+    let promotion = git::test_commit(&c.vault, &c.base, &sha, "feature.txt", |gate| {
         assert!(gate.join(".git").is_dir());
         assert_eq!(git::git(gate, &["remote"])?, "");
         assert!(git::git(gate, &["config", "--local", "--get", "brigade.marker"]).is_err());
@@ -76,16 +87,9 @@ fn only_reviewed_objects_cross_the_three_repository_boundaries() {
         Ok(())
     })
     .unwrap();
-    assert!(git::git(&c.vault, &["config", "--local", "--get", "brigade.marker"]).is_err());
+    assert!(!c.vault.join("config").exists() && !c.vault.join(".git").exists());
     assert!(git::git(&c.target, &["cat-file", "-e", &sha]).is_err());
-    git::fast_forward(
-        &c.target,
-        "main",
-        &c.base,
-        &sha,
-        git::prepare_merge_pack(&c.vault, &c.base, &sha).unwrap(),
-    )
-    .unwrap();
+    git::fast_forward(&c.target, "main", &c.base, &sha, &c.stamp, promotion).unwrap();
     assert_eq!(git::base(&c.target, "main").unwrap(), sha);
 }
 
@@ -94,21 +98,68 @@ fn gate_cannot_leave_modified_tracked_files_and_target_settings_drift_blocks_mer
     let c = Copies::new();
     let (sha, pack) = c.candidate();
     git::accept_submission(&c.vault, pack.path(), &c.base, &sha, "feature.txt").unwrap();
-    let err = git::test_commit(&c.vault, &sha, |gate| {
+    let err = git::test_commit(&c.vault, &c.base, &sha, "feature.txt", |gate| {
         fs::write(gate.join("feature.txt"), "changed by a test\n")?;
         Ok(())
     })
     .unwrap_err();
     assert!(err.to_string().contains("tracked files"), "{err}");
-    git::verify_target(&c.target, &c.vault).unwrap();
+    git::verify_target(&c.target, "main", &c.stamp).unwrap();
     git::git(
         &c.target,
         &["config", "brigade.marker", "new owner setting"],
     )
     .unwrap();
-    assert!(git::verify_target(&c.target, &c.vault)
+    assert!(git::verify_target(&c.target, "main", &c.stamp)
         .unwrap_err()
         .to_string()
         .contains("settings"));
     assert_eq!(git::base(&c.target, "main").unwrap(), c.base);
+}
+
+#[test]
+fn diff_escapes_controls_and_corrupt_stored_content_cannot_be_reviewed() {
+    let c = Copies::new();
+    fs::write(c.worker.join("feature.txt"), b"column\tvalue\0end\n").unwrap();
+    git::config_commit(&c.worker, &["feature.txt"], "Include raw data").unwrap();
+    let pack = tempfile::NamedTempFile::new().unwrap();
+    let sha = git::export_submission(&c.worker, &c.base, pack.as_file()).unwrap();
+    git::accept_submission(&c.vault, pack.path(), &c.base, &sha, "feature.txt").unwrap();
+    let preview = git::verify_snapshot(&c.vault, &c.base, &sha, "feature.txt", true)
+        .unwrap()
+        .unwrap();
+    assert!(
+        preview.contains("+column\\tvalue") && !preview.contains('\0'),
+        "{preview:?}"
+    );
+    fs::write(c.vault.join("submitted.pack"), b"interrupted snapshot copy").unwrap();
+    assert!(git::verify_snapshot(&c.vault, &c.base, &sha, "feature.txt", true).is_err());
+    assert_eq!(git::base(&c.target, "main").unwrap(), c.base);
+}
+
+#[test]
+fn required_checkout_filters_are_rejected_before_a_harness_starts() {
+    let c = Copies::new();
+    fs::write(
+        c.target.join(".gitattributes"),
+        "feature.txt filter=content-store\n",
+    )
+    .unwrap();
+    git::config_commit(
+        &c.target,
+        &[".gitattributes"],
+        "Declare checkout requirement",
+    )
+    .unwrap();
+    let base = git::base(&c.target, "main").unwrap();
+    let error = git::prepare_task(
+        &c.target,
+        &c._tmp.path().join("second worker"),
+        &c._tmp.path().join("second snapshot"),
+        10,
+        "main",
+        &base,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("checkout filter"), "{error:#}");
 }

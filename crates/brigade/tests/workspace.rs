@@ -1,0 +1,524 @@
+use brigade_core::{config::Workspace, git};
+use brigade_runtime::ipc::{call, workspace_from_env, Request, Tool};
+use serde_json::Value;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_brigade");
+struct Fixture {
+    _temp: tempfile::TempDir,
+    ws: Workspace,
+    host: Child,
+}
+fn cli(root: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .arg("-w")
+        .arg(root)
+        .args(args)
+        .env_remove("BRIGADE_WORKSPACE")
+        .env_remove("BRIGADE_RUN_TOKEN")
+        .output()
+        .unwrap()
+}
+fn ok(root: &Path, args: &[&str]) -> Value {
+    let out = cli(root, args);
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+fn until<T>(mut predicate: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(t) = predicate() {
+            return t;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for state");
+        thread::sleep(Duration::from_millis(60))
+    }
+}
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project folder");
+        let created = Command::new(BIN).arg("demo").arg(&root).output().unwrap();
+        assert!(
+            created.status.success(),
+            "{}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        let ws = Workspace::at(&root).unwrap();
+        let host = Command::new(BIN)
+            .arg("-w")
+            .arg(&root)
+            .arg("serve")
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut fixture = Self {
+            _temp: temp,
+            ws,
+            host,
+        };
+        until(|| {
+            assert!(fixture.host.try_wait().unwrap().is_none(), "host exited");
+            call(&fixture.ws, Request::Status).ok()
+        });
+        fixture
+    }
+    fn state(&self, id: i64, state: &str, ended: bool) -> Value {
+        until(|| {
+            let board = call(&self.ws, Request::Status).unwrap();
+            let task = board["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == id)
+                .unwrap();
+            assert!(
+                task["state"] != "failed",
+                "task {id} failed: {}",
+                call(&self.ws, Request::Events { task: id }).unwrap()
+            );
+            (task["state"] == state && (!ended || board["live"].get(id.to_string()).is_none()))
+                .then(|| task.clone())
+        })
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Ok(v) = call(&self.ws, Request::Status) {
+            for key in v["live"].as_object().into_iter().flatten().map(|(k, _)| k) {
+                let _ = call(
+                    &self.ws,
+                    Request::Cancel {
+                        task: key.parse().unwrap(),
+                        reason: "fixture cleanup".into(),
+                    },
+                );
+            }
+            for _ in 0..40 {
+                if call(&self.ws, Request::Down).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        for _ in 0..50 {
+            if self.host.try_wait().unwrap().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.host.kill();
+        let _ = self.host.wait();
+    }
+}
+
+#[test]
+fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let original = git::git(&root.join("web"), &["rev-parse", "HEAD"]).unwrap();
+    assert!(!cli(root, &["init", "--yes"]).status.success());
+    assert_eq!(git::git(&f.ws.dir, &["status", "--porcelain"]).unwrap(), "");
+    let master = ok(root, &["ask", "Keep web and iOS in sync"])["id"]
+        .as_i64()
+        .unwrap();
+    f.state(master, "done", true);
+    let board = ok(root, &["status", "--json"]);
+    let children = board["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["parent"] == master)
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 2);
+    let task = |repo: &str| {
+        children.iter().find(|t| t["repo"] == repo).unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    let (web, ios) = (task("web"), task("ios"));
+    for id in [web, ios] {
+        ok(root, &["start", &id.to_string()]);
+    }
+    let board = ok(root, &["status", "--json"]);
+    assert_eq!(board["live"].as_object().unwrap().len(), 2);
+    let attach = || Request::Attach {
+        task: web,
+        rows: 24,
+        cols: 90,
+    };
+    let lease = call(&f.ws, attach()).unwrap()["lease"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(call(&f.ws, attach())
+        .unwrap_err()
+        .to_string()
+        .contains("keyboard"));
+    until(|| {
+        call(
+            &f.ws,
+            Request::Screen {
+                task: web,
+                lease: lease.clone(),
+                cols: 90,
+                rows: 24,
+            },
+        )
+        .unwrap()["screen"]
+            .as_str()
+            .unwrap()
+            .contains("Type `inbox`")
+            .then_some(())
+    });
+    call(&f.ws, Request::Detach { task: web, lease }).unwrap();
+    ok(
+        root,
+        &[
+            "cancel",
+            &ios.to_string(),
+            "--reason",
+            "Changed API contract",
+        ],
+    );
+    f.state(ios, "canceled", true);
+    assert!(f.ws.tree("ios", ios).exists());
+    assert!(
+        !cli(root, &["merge", &ios.to_string(), "--commit", &original])
+            .status
+            .success()
+    );
+    assert!(cli(root, &["attach", "web-dev", "--line", "finish"])
+        .status
+        .success());
+    let submitted = f.state(web, "submitted", true);
+    let sha = submitted["sha"].as_str().unwrap();
+    assert_ne!(sha, original);
+    assert!(
+        !cli(root, &["merge", &web.to_string(), "--commit", &original])
+            .status
+            .success()
+    );
+    ok(
+        root,
+        &[
+            "config",
+            "gate",
+            "web",
+            "--",
+            "git",
+            "rev-parse",
+            "--verify",
+            "missing-brigade-ref",
+        ],
+    );
+    assert!(!cli(root, &["merge", &web.to_string(), "--commit", sha])
+        .status
+        .success());
+    assert_eq!(
+        git::git(&root.join("web"), &["rev-parse", "HEAD"]).unwrap(),
+        original
+    );
+    ok(
+        root,
+        &[
+            "config",
+            "gate",
+            "web",
+            "--",
+            "git",
+            "show",
+            "--check",
+            "--oneline",
+            "HEAD",
+        ],
+    );
+    let merged = ok(root, &["merge", &web.to_string(), "--commit", sha]);
+    assert_eq!(
+        git::git(&root.join("web"), &["rev-parse", "HEAD"]).unwrap(),
+        sha
+    );
+    assert!(fs::read_to_string(root.join("web/demo.txt"))
+        .unwrap()
+        .contains("Keep web and iOS in sync"));
+    let next = merged["queued"].as_array().unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(
+        f.state(next[0].as_i64().unwrap(), "queued", true)["agent"],
+        "ios-pm"
+    );
+    assert!(!cli(root, &["merge", &web.to_string(), "--commit", sha])
+        .status
+        .success());
+    let audit = ok(root, &["events", &web.to_string()]);
+    assert!(audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["event"] == "gate.rejected"));
+}
+
+#[test]
+fn repository_scope_checks_both_sides_of_renames_and_protected_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    git::git(root, &["init", "-b", "main"]).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("outside"), "outside").unwrap();
+    git::config_commit(root, &["outside"], "seed").unwrap();
+    let base = git::git(root, &["rev-parse", "HEAD"]).unwrap();
+    git::git(root, &["mv", "outside", "src/inside"]).unwrap();
+    git::git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@localhost",
+            "commit",
+            "-m",
+            "rename",
+        ],
+    )
+    .unwrap();
+    let sha = git::git(root, &["rev-parse", "HEAD"]).unwrap();
+    assert!(git::check_scope(root, &base, &sha, "src").is_err());
+    assert!(git::check_scope(root, &base, &sha, ".").is_ok());
+    let protected = PathBuf::from(".github/hooks");
+    fs::create_dir_all(root.join(&protected)).unwrap();
+    fs::write(root.join(protected).join("brigade.json"), "{}").unwrap();
+    git::config_commit(root, &[".github/hooks/brigade.json"], "policy change").unwrap();
+    assert!(git::check_scope(
+        root,
+        &base,
+        &git::git(root, &["rev-parse", "HEAD"]).unwrap(),
+        "."
+    )
+    .is_err());
+    git::git(root, &["rm", ".github/hooks/brigade.json"]).unwrap();
+    git::git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@localhost",
+            "commit",
+            "-m",
+            "remove protected change",
+        ],
+    )
+    .unwrap();
+    // The final tree no longer contains that file, but fast-forwarding would publish it in history.
+    assert!(git::check_scope(
+        root,
+        &base,
+        &git::git(root, &["rev-parse", "HEAD"]).unwrap(),
+        "."
+    )
+    .is_err());
+}
+
+#[test]
+fn cancel_during_gate_blocks_merge_and_retains_work() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let base = git::git(&root.join("web"), &["rev-parse", "HEAD"]).unwrap();
+    let task = ok(
+        root,
+        &["add", "web-dev", "Demo edit", "--scope", "demo.txt"],
+    )["id"]
+        .as_i64()
+        .unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let flag = root.join("gate-started");
+    ok(
+        root,
+        &[
+            "config",
+            "gate",
+            "web",
+            "--",
+            exe.to_str().unwrap(),
+            "--ignored",
+            "--exact",
+            "slow_gate_fixture",
+            "--skip",
+            flag.to_str().unwrap(),
+        ],
+    );
+    ok(root, &["start", &task.to_string()]);
+    assert!(
+        cli(root, &["attach", &task.to_string(), "--line", "finish"])
+            .status
+            .success()
+    );
+    let sha = f.state(task, "submitted", true)["sha"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut merge = Command::new(BIN)
+        .arg("-w")
+        .arg(root)
+        .args(["merge", &task.to_string(), "--commit", &sha])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    until(|| {
+        assert!(
+            merge.try_wait().unwrap().is_none(),
+            "gate exited before fixture signaled"
+        );
+        flag.is_file().then_some(())
+    });
+    ok(
+        root,
+        &["cancel", &task.to_string(), "--reason", "Contract replaced"],
+    );
+    assert!(!until(|| merge.try_wait().unwrap()).success());
+    f.state(task, "canceled", true);
+    assert_eq!(
+        git::git(&root.join("web"), &["rev-parse", "HEAD"]).unwrap(),
+        base
+    );
+    assert!(f.ws.tree("web", task).join("demo.txt").is_file());
+    assert!(!ok(root, &["status", "--json"])["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["parent"] == task));
+}
+
+#[test]
+#[ignore = "test gate executable launched by cancel_during_gate_blocks_merge_and_retains_work"]
+fn slow_gate_fixture() {
+    let marker = std::env::args()
+        .skip_while(|s| s != "--skip")
+        .nth(1)
+        .unwrap();
+    fs::write(marker, "running").unwrap();
+    thread::sleep(Duration::from_secs(12));
+}
+
+#[test]
+fn custom_harness_is_scoped_and_can_query_knowledge() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let mut cfg = call(&f.ws, Request::Config).unwrap();
+    cfg["harnesses"]["probe"] = serde_json::json!({"program":std::env::current_exe().unwrap(),
+        "args":["--ignored","--exact","agent_contract_fixture","--nocapture"]});
+    cfg["routing"]["probe"] = cfg["routing"]["demo"].clone();
+    cfg["agents"]["web-qa"]["driver"] = "probe".into();
+    call(
+        &f.ws,
+        Request::Apply {
+            settings: Box::new(serde_json::from_value(cfg).unwrap()),
+        },
+    )
+    .unwrap();
+    let task = ok(root, &["add", "web-qa", "Exercise agent API"])["id"]
+        .as_i64()
+        .unwrap();
+    ok(root, &["start", &task.to_string()]);
+    f.state(task, "done", true);
+    let audit = ok(root, &["events", &task.to_string()]);
+    assert!(audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["event"] == "policy.denied"));
+    assert!(audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["event"] == "message.sent"));
+    let proposals = ok(root, &["knowledge", "proposals"]);
+    assert!(ok(root, &["knowledge", "search", "nightly"])
+        .as_array()
+        .unwrap()
+        .is_empty());
+    ok(
+        root,
+        &["knowledge", "accept", proposals[0]["id"].as_str().unwrap()],
+    );
+    assert_eq!(
+        ok(root, &["knowledge", "search", "nightly"])
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(git::git(&f.ws.dir, &["status", "--porcelain"]).unwrap(), "");
+}
+#[test]
+#[ignore = "managed test harness launched by custom_harness_is_scoped_and_can_query_knowledge"]
+fn agent_contract_fixture() {
+    let ws = workspace_from_env().unwrap();
+    assert!(call(&ws, Request::Config)
+        .unwrap_err()
+        .to_string()
+        .contains("operator-only"));
+    let search = call(
+        &ws,
+        Request::Tool {
+            call: Tool::KnowledgeSearch {
+                query: "parity".into(),
+            },
+        },
+    )
+    .unwrap();
+    assert!(search
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["path"].as_str().unwrap().ends_with("parity.md")));
+    assert!(call(
+        &ws,
+        Request::Tool {
+            call: Tool::MessageSend {
+                to: "ios-dev".into(),
+                body: "QA note".into()
+            }
+        }
+    )
+    .is_err());
+    call(
+        &ws,
+        Request::Tool {
+            call: Tool::MessageSend {
+                to: "web-dev".into(),
+                body: "QA note".into(),
+            },
+        },
+    )
+    .unwrap();
+    call(
+        &ws,
+        Request::Tool {
+            call: Tool::KnowledgePropose {
+                title: "Test cadence".into(),
+                body: "Run the parity suite nightly.".into(),
+            },
+        },
+    )
+    .unwrap();
+    call(
+        &ws,
+        Request::Tool {
+            call: Tool::TaskSubmit {},
+        },
+    )
+    .unwrap();
+}

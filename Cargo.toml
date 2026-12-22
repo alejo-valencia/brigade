@@ -1,0 +1,19 @@
+[workspace]
+members = ["crates/brigade-core", "crates/brigade-runtime", "crates/brigade"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+repository = "https://github.com/alejo-valencia/brigade"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+tempfile = "3"
+uuid = { version = "1", features = ["v4","serde"] }
+brigade-core = { path = "crates/brigade-core" }
+brigade-runtime = { path = "crates/brigade-runtime" }

@@ -1,0 +1,475 @@
+mod demo;
+mod ui;
+use anyhow::{bail, ensure, Context, Result};
+use brigade_core::config::{Driver, Profile, Settings, Workspace};
+use brigade_runtime::{
+    daemon,
+    ipc::{self, Request},
+    mcp,
+};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::Value;
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{self, IsTerminal, Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Coordinate coding agents across local Git repositories"
+)]
+struct Cli {
+    /// Workspace parent folder (also discovered from the current directory).
+    #[arg(long, short = 'w', global = true)]
+    workspace: Option<PathBuf>,
+    /// Emit machine-readable results.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: Action,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// Discover repositories and approve the workspace plan.
+    Init {
+        #[arg(long, value_enum)]
+        driver: Option<Native>,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Create a new two-repository offline demo; never reuse an existing directory.
+    Demo { path: PathBuf },
+    /// Start the workspace host and wait until it is ready.
+    Up,
+    /// Run the workspace host in the foreground.
+    Serve,
+    /// Stop an idle workspace host.
+    Down,
+    /// Show the live team and task board.
+    Ui,
+    /// List agents and task states.
+    Status,
+    /// Give the master agent a planning goal.
+    Ask { goal: String },
+    /// Queue a task. Starting an agent is a separate operator action.
+    Add {
+        agent: String,
+        title: String,
+        #[arg(long, default_value = ".")]
+        scope: String,
+        #[arg(long, value_enum)]
+        profile: Option<Tier>,
+    },
+    /// Start an approved task in a new PTY.
+    Start { task: i64 },
+    /// Take over a live terminal by task ID or agent name; Ctrl+] detaches.
+    Attach {
+        agent: String,
+        /// Send one line under the same exclusive keyboard lease and detach.
+        #[arg(long)]
+        line: Option<String>,
+    },
+    /// Revoke a task and stop its managed processes. Keep its worktree.
+    Cancel {
+        task: i64,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Run the configured test gate and approve this exact SHA for a local fast-forward.
+    Merge {
+        task: i64,
+        #[arg(long)]
+        commit: String,
+    },
+    /// Read the audit trail for one task.
+    Events { task: i64 },
+    /// Inspect or change workspace configuration (no hand-editing required).
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+    /// Search reviewed facts, inspect proposals or accept one into the workspace Git repo.
+    Knowledge {
+        #[command(subcommand)]
+        cmd: KnowledgeCmd,
+    },
+    /// Refresh the index of approved Markdown paths.
+    Reindex,
+    #[command(hide = true)]
+    Mcp,
+    #[command(hide = true)]
+    DemoAgent { config: PathBuf },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ManagedChild {
+        permit: PathBuf,
+        #[arg(last=true,required=true,num_args=1..)]
+        args: Vec<std::ffi::OsString>,
+    },
+}
+#[derive(Clone, ValueEnum)]
+enum Native {
+    Copilot,
+    Claude,
+    Demo,
+}
+#[derive(Clone, ValueEnum)]
+enum Tier {
+    Fast,
+    Balanced,
+    Deep,
+}
+impl From<Tier> for Profile {
+    fn from(v: Tier) -> Self {
+        match v {
+            Tier::Fast => Self::Fast,
+            Tier::Balanced => Self::Balanced,
+            Tier::Deep => Self::Deep,
+        }
+    }
+}
+#[derive(Subcommand)]
+enum ConfigCmd {
+    Show,
+    /// Set a JSON pointer to a YAML value, e.g. /agents/web-dev/driver claude.
+    Set {
+        pointer: String,
+        value: String,
+    },
+    /// Replace the full configuration with validated YAML. Use "-" for stdin.
+    Apply {
+        file: PathBuf,
+    },
+    /// Configure the test executable and its arguments for a repository.
+    Gate {
+        repo: String,
+        #[arg(last=true,required=true,num_args=1..)]
+        command: Vec<String>,
+    },
+}
+#[derive(Subcommand)]
+enum KnowledgeCmd {
+    Search { query: String },
+    Proposals,
+    Accept { id: String },
+}
+fn main() {
+    if let Err(e) = execute() {
+        eprintln!("brigade: {e:#}");
+        std::process::exit(1)
+    }
+}
+
+fn prompt(question: &str) -> Result<String> {
+    eprint!("{question} ");
+    io::stderr().flush()?;
+    let mut text = String::new();
+    ensure!(
+        io::stdin().read_line(&mut text)? > 0,
+        "setup canceled at end of input"
+    );
+    Ok(text.trim().into())
+}
+fn installed(name: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| {
+        dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+            .is_file()
+    })
+}
+fn setup(ws: &Workspace, chosen: Option<&Native>, yes: bool) -> Result<Settings> {
+    if !yes {
+        ensure!(
+            io::stdin().is_terminal(),
+            "interactive approval required; use --yes for scripted setup"
+        );
+    }
+    let default = if installed("copilot") || !installed("claude") {
+        "copilot"
+    } else {
+        "claude"
+    };
+    let driver = match chosen {
+        Some(Native::Copilot) => Driver::Copilot,
+        Some(Native::Claude) => Driver::Claude,
+        Some(Native::Demo) => Driver::Demo,
+        None => {
+            let answer = if yes {
+                String::new()
+            } else {
+                prompt(&format!(
+                    "Primary harness: copilot, claude, or demo [{default}]?"
+                ))?
+            };
+            match if answer.is_empty() { default } else { &answer } {
+                "copilot" => Driver::Copilot,
+                "claude" => Driver::Claude,
+                "demo" => Driver::Demo,
+                _ => bail!("unknown harness"),
+            }
+        }
+    };
+    let mut s = Settings::propose(ws, driver.clone())?;
+    eprintln!(
+        "Workspace: {}\nRepositories: {}",
+        ws.root.display(),
+        s.repos.keys().cloned().collect::<Vec<_>>().join(", ")
+    );
+    if !yes {
+        let list = prompt("Use all repositories [Enter], or enter IDs separated by commas:")?;
+        if !list.is_empty() {
+            let selected: BTreeSet<_> = list.split(',').map(str::trim).collect();
+            ensure!(
+                selected.iter().all(|k| s.repos.contains_key(*k)),
+                "selection contains an unknown repository"
+            );
+            s.repos.retain(|k, _| selected.contains(k.as_str()));
+            s.agents
+                .retain(|_, a| a.repo.as_ref().is_none_or(|r| s.repos.contains_key(r)));
+            let names: BTreeSet<_> = s.agents.keys().cloned().collect();
+            for a in s.agents.values_mut() {
+                a.contacts.retain(|c| names.contains(c));
+            }
+            s.on_merge
+                .retain(|_, r| s.repos.contains_key(&r.repo) && s.agents.contains_key(&r.planner));
+        }
+        if !s.doc_paths.is_empty() {
+            eprintln!("Shared Markdown sources: {:?}", s.doc_paths);
+            match prompt("Include these sources in agent search? [y/N]")?
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "y" | "yes" => {}
+                _ => s.doc_paths.clear(),
+            }
+        }
+    }
+    eprintln!("Harness: {}\nAgents: {}\nMerge triggers: {:?}\nDocument paths: {:?}\nNo agent starts during setup.",
+        driver.id(),s.agents.keys().cloned().collect::<Vec<_>>().join(", "),s.on_merge.keys().collect::<Vec<_>>(),s.doc_paths);
+    if !yes
+        && !matches!(
+            prompt("Create .brigade with this plan? [y/N]")?
+                .to_ascii_lowercase()
+                .as_str(),
+            "y" | "yes"
+        )
+    {
+        bail!("not approved; no changes made")
+    }
+    Ok(s)
+}
+
+fn execute() -> Result<()> {
+    let cli = Cli::parse();
+    let cwd = match &cli.workspace {
+        Some(p) => p.clone(),
+        None => std::env::current_dir()?,
+    };
+    match &cli.action {
+        Action::Init { driver, yes } => {
+            let ws = Workspace::at(&cwd)?;
+            ensure!(
+                !ws.dir.exists(),
+                ".brigade already exists; not overwriting it"
+            );
+            let cfg = setup(&ws, driver.as_ref(), *yes)?;
+            ws.init(&cfg)?;
+            return output(
+                serde_json::json!({"initialized":ws.dir,"next":"brigade ui"}),
+                cli.json,
+            );
+        }
+        Action::Demo { path } => return demo::create(&cwd.join(path)),
+        Action::Mcp => return mcp::bridge(&ipc::workspace_from_env()?),
+        Action::DemoAgent { config } => return demo::agent(config),
+        #[cfg(windows)]
+        Action::ManagedChild { permit, args } => {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !permit.is_file() {
+                ensure!(Instant::now() < until, "process job assignment timed out");
+                thread::sleep(Duration::from_millis(10));
+            }
+            let (program, rest) = args.split_first().context("missing managed executable")?;
+            let status = Command::new(program)
+                .args(rest)
+                .status()
+                .context("start managed executable")?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        _ => {}
+    }
+    let ws = if cli.workspace.is_some() {
+        Workspace::find(&cwd)?
+    } else {
+        ipc::workspace_from_env()?
+    };
+    let req = match cli.action {
+        Action::Serve => return daemon::serve(ws),
+        Action::Up => return up(&ws),
+        Action::Ui => {
+            up(&ws)?;
+            return ui::board(&ws);
+        }
+        Action::Down => Request::Down,
+        Action::Status => {
+            let v = ipc::call(&ws, Request::Status)?;
+            if cli.json {
+                return output(v, true);
+            }
+            return ui::print_status(v);
+        }
+        Action::Ask { goal } => Request::Ask { goal },
+        Action::Start { task } => Request::Start { task },
+        Action::Add {
+            agent,
+            title,
+            scope,
+            profile,
+        } => Request::Add {
+            agent,
+            title,
+            scope,
+            profile: profile.map(Into::into),
+        },
+        Action::Attach { agent, line } => {
+            let id = ui::resolve_live(&ws, &agent)?;
+            return if let Some(text) = line {
+                ui::one_line(&ws, id, &text)
+            } else {
+                ui::attached(&ws, id)
+            };
+        }
+        Action::Cancel { task, reason } => Request::Cancel { task, reason },
+        Action::Merge { task, commit } => Request::Merge { task, commit },
+        Action::Events { task } => Request::Events { task },
+        Action::Reindex => Request::Reindex,
+        Action::Knowledge { cmd } => match cmd {
+            KnowledgeCmd::Search { query } => Request::Knowledge { query },
+            KnowledgeCmd::Proposals => Request::Proposals,
+            KnowledgeCmd::Accept { id } => Request::Accept { id },
+        },
+        Action::Config { cmd } => match cmd {
+            ConfigCmd::Show => {
+                let v = ipc::call(&ws, Request::Config)?;
+                if cli.json {
+                    return output(v, true);
+                }
+                print!("{}", serde_yaml_ng::to_string(&v)?);
+                return Ok(());
+            }
+            ConfigCmd::Gate { repo, command } => Request::Gate { repo, command },
+            ConfigCmd::Apply { file } => {
+                let mut text = String::new();
+                if file == Path::new("-") {
+                    io::stdin().read_to_string(&mut text)?;
+                } else {
+                    text = fs::read_to_string(file)?;
+                }
+                Request::Apply {
+                    settings: Box::new(serde_yaml_ng::from_str(&text)?),
+                }
+            }
+            ConfigCmd::Set { pointer, value } => {
+                let mut cfg = ipc::call(&ws, Request::Config)?;
+                *cfg.pointer_mut(&pointer)
+                    .context("unknown configuration pointer; use `config apply` for new keys")? =
+                    serde_yaml_ng::from_str(&value)?;
+                Request::Apply {
+                    settings: Box::new(serde_json::from_value(cfg)?),
+                }
+            }
+        },
+        Action::Init { .. } | Action::Demo { .. } | Action::Mcp | Action::DemoAgent { .. } => {
+            unreachable!()
+        }
+        #[cfg(windows)]
+        Action::ManagedChild { .. } => unreachable!(),
+    };
+    output(ipc::call(&ws, req)?, cli.json)
+}
+fn output(v: Value, compact: bool) -> Result<()> {
+    if compact {
+        println!("{}", serde_json::to_string(&v)?);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    }
+    Ok(())
+}
+fn up(ws: &Workspace) -> Result<()> {
+    match ipc::call(ws, Request::Status) {
+        Ok(_) => return Ok(()),
+        Err(e)
+            if e.chain()
+                .filter_map(|c| c.downcast_ref::<io::Error>())
+                .any(|e| {
+                    matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    )
+                }) => {}
+        Err(e) => return Err(e),
+    }
+    ensure!(
+        std::env::var_os("BRIGADE_RUN_TOKEN").is_none(),
+        "a managed run cannot start a host"
+    );
+    let run = ws.dir.join("run");
+    fs::create_dir_all(&run)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(run.join("host.log"))?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("--workspace")
+        .arg(&ws.root)
+        .arg("serve")
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // The host must outlive the terminal that started `brigade ui`.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0200 | 0x0800_0000);
+    }
+    let mut child = cmd.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if ipc::call(ws, Request::Status).is_ok() {
+            return Ok(());
+        }
+        if let Some(s) = child.try_wait()? {
+            bail!("host exited ({s}); see {}", run.join("host.log").display())
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            bail!(
+                "host startup timed out; see {}",
+                run.join("host.log").display()
+            )
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}

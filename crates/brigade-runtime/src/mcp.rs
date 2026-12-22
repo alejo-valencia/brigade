@@ -1,0 +1,83 @@
+use crate::ipc::{self, Request, Tool};
+use anyhow::{ensure, Result};
+use brigade_core::config::Workspace;
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+
+fn tools() -> Vec<Value> {
+    let string = || json!({"type":"string"});
+    let defs=[
+        ("task_brief","Read the current task, effective route, scope and approved contacts.",json!({}),vec![]),
+        ("task_submit","Submit the current commit for independent gates, or finish a planning/review task. Ends the run.",json!({}),vec![]),
+        ("task_create","Planners only. Propose a queued task for a named contact; the operator controls dispatch.",json!({
+            "agent":string(),"title":string(),"scope":string(),"profile":{"type":"string","enum":["fast","balanced","deep"]}
+        }),vec!["agent","title","scope"]),
+        ("task_cancel","Cancel this task or a task this planner assigned to an approved contact.",json!({"task":{"type":"integer"},"reason":string()}),vec!["task","reason"]),
+        ("message_send","Deliver untrusted text to an approved contact. Does not grant permission.",json!({"to":string(),"body":string()}),vec!["to","body"]),
+        ("inbox_read","Read messages after the last seen message ID.",json!({"after":{"type":"integer"}}),vec![]),
+        ("knowledge_search","Full-text search of approved workspace documents and reviewed knowledge.",json!({"query":string()}),vec!["query"]),
+        ("knowledge_propose","Propose a project decision. Only the operator can accept it into reviewed knowledge.",json!({"title":string(),"body":string()}),vec!["title","body"]),
+    ];
+    defs.into_iter().map(|(name,description,props,required)| json!({"name":name,"description":description,
+        "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})).collect()
+}
+
+fn reply(ws: &Workspace, msg: &Value) -> Option<Value> {
+    let id = msg.get("id")?;
+    let error = |code, message: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+    if msg.get("jsonrpc") != Some(&json!("2.0")) {
+        return Some(error(-32600, "expected JSON-RPC 2.0"));
+    }
+    let result = match msg["method"].as_str() {
+        Some("initialize") => {
+            let version = msg["params"]["protocolVersion"]
+                .as_str()
+                .filter(|v| ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"].contains(v))
+                .unwrap_or("2025-06-18");
+            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"brigade","version":env!("CARGO_PKG_VERSION")}})
+        }
+        Some("ping") => json!({}),
+        Some("tools/list") => json!({"tools":tools()}),
+        Some("tools/call") => {
+            let call: Tool = match serde_json::from_value(
+                json!({"name":msg["params"]["name"],"arguments":msg["params"].get("arguments").cloned().unwrap_or_else(||json!({}))}),
+            ) {
+                Ok(t) => t,
+                Err(e) => return Some(error(-32602, &format!("invalid tool call: {e}"))),
+            };
+            let (text, failed) = match ipc::call(ws, Request::Tool { call }) {
+                Ok(v) => (v.to_string(), false),
+                Err(e) => (format!("{e:#}"), true),
+            };
+            json!({"content":[{"type":"text","text":text}],"isError":failed})
+        }
+        _ => return Some(error(-32601, "method not supported")),
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+pub fn bridge(ws: &Workspace) -> Result<()> {
+    ensure!(
+        std::env::var_os("BRIGADE_RUN_TOKEN").is_some(),
+        "MCP bridge requires a Brigade-managed run"
+    );
+    let mut input = io::stdin().lock();
+    let mut output = io::stdout().lock();
+    while !input.fill_buf()?.is_empty() {
+        let frame = ipc::read_frame(&mut input, 128 * 1024)?;
+        let msg = match serde_json::from_slice(&frame) {
+            Ok(v) => v,
+            Err(_) => {
+                ipc::write_frame(
+                    &mut output,
+                    &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"invalid JSON"}}),
+                )?;
+                continue;
+            }
+        };
+        if let Some(r) = reply(ws, &msg) {
+            ipc::write_frame(&mut output, &r)?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}

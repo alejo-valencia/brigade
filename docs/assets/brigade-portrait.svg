@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="520" height="650" viewBox="0 0 520 650" role="img" aria-labelledby="title desc">
+  <title id="title">Brigade — Work in parallel. Merge by approval.</title>
+  <desc id="desc">Portrait of a Brigade handoff. A task in the web repository branches from main and returns after its approved commit passes the gate. The merge queues a parity plan in the iOS repository.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; }
+    .mono { font-family: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace; }
+    .label { font-size: 16px; letter-spacing: 1.5px; fill: #b7c3ce; }
+  </style>
+  <rect width="520" height="650" rx="18" fill="#111827"/>
+  <g transform="translate(31 36)" fill="#f3f4f6">
+    <polygon points="32,19 38.96,23.02 38.96,10.02 32,6 9.48,19 9.48,32"/>
+    <polygon points="43.26,38.50 36.30,42.52 47.56,49.02 54.52,45 54.52,19 43.26,12.50"/>
+    <polygon points="20.74,38.50 20.74,30.47 9.48,36.97 9.48,45 32,58 43.26,51.50"/>
+    <polygon points="38.96,36.02 32,40.03 25.04,36.02 25.04,27.98 32,23.97 38.96,27.98" fill="#ea580c"/>
+  </g>
+  <text x="105" y="84" font-size="43" font-weight="700" letter-spacing="-1.7" fill="#f3f4f6">Brigade</text>
+  <g font-size="49" font-weight="650" letter-spacing="-2">
+    <text x="38" y="176" fill="#f3f4f6">Work in parallel.</text>
+    <text x="38" y="235" fill="#ffac83">Merge by approval.</text>
+  </g>
+  <path d="M40 278H480" stroke="#354456"/>
+  <text x="40" y="324" class="mono label">WEB REPOSITORY</text>
+  <text x="478" y="349" text-anchor="end" class="mono" font-size="17" fill="#f3f4f6">main</text>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M41 368H479" stroke="#8394a4" stroke-width="3"/>
+    <path d="M65 368C98 368 98 430 131 430H333C368 430 368 368 403 368" stroke="#ffac83" stroke-width="5"/>
+    <path d="M403 382V544Q403 568 379 568H302" stroke="#a5b6c6" stroke-width="2" stroke-dasharray="4 7"/>
+    <path d="m310 562-9 6 9 6" stroke="#a5b6c6" stroke-width="2"/>
+  </g>
+  <circle cx="65" cy="368" r="6" fill="#111827" stroke="#b7c3ce" stroke-width="3"/>
+  <path d="m257 420 10 10-10 10-10-10Z" fill="#111827" stroke="#ffac83" stroke-width="3"/>
+  <circle cx="403" cy="368" r="8" fill="#ffac83"/>
+  <text x="132" y="471" font-size="19" fill="#f3f4f6">Test the approved SHA</text>
+  <text x="388" y="506" text-anchor="end" class="mono" font-size="15" fill="#b7c3ce">task.merged</text>
+  <text x="40" y="556" class="mono label">iOS REPOSITORY</text>
+  <text x="40" y="587" font-size="21" fill="#f3f4f6">Queue a parity plan</text>
+  <path d="M222 579 233 568H286" fill="none" stroke="#647688" stroke-width="2"/>
+  <circle cx="286" cy="568" r="6" fill="#111827" stroke="#b7c3ce" stroke-width="2"/>
+</svg>

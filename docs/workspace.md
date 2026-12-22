@@ -7,20 +7,20 @@ uses the currently checked-out local branches. A repository needs a first
 commit before a task can start. Init will not overwrite an existing `.brigade`.
 
 The wizard proposes a workspace master and a PM, developer, and QA agent for
-each selected repo. If both `web` and `ios` exist, it proposes a `web-to-ios`
-merge trigger. `init --driver demo|copilot|claude --yes` accepts these defaults,
+each selected repo. It does not infer relationships between repositories.
+`init --driver demo|copilot|claude --yes` accepts the setup defaults,
 including root Markdown files and `docs/`, without prompts.
 
 ```text
 workspace/
-  web/                      existing checkout
-  ios/                      independent checkout
+  alpha/                    existing checkout
+  beta/                     independent checkout
   docs/                     shared project documents
   .brigade/                 separate Git repository
     workspace.yaml          repos, agents, contacts, routes, limits and triggers
     knowledge/              reviewed Markdown
     state.db                local SQLite state and search index (not in Git)
-    worktrees/web/t-3/      task branch (not in config Git)
+    worktrees/alpha/t-3/    task branch (not in config Git)
     run/                    local credentials and run files (not in Git)
 ```
 
@@ -35,12 +35,12 @@ brigade config show
 brigade config set /max_runs 3
 brigade config set /max_minutes 20
 brigade config set /routing/claude/deep/model opus
-brigade config gate web -- npm test
+brigade config gate alpha -- cargo test --locked
 brigade config apply ./reviewed-workspace.yaml
-brigade add web-dev "Update the account page" --scope src/account --profile balanced
+brigade add alpha-dev "Improve error messages" --scope src --profile balanced
 brigade start 1
-brigade attach web-dev
-brigade cancel 1 --reason "The API contract changed"
+brigade attach alpha-dev
+brigade cancel 1 --reason "The requirements changed"
 ```
 
 `config show` emits YAML. `config set` updates an existing JSON pointer with
@@ -71,9 +71,14 @@ options can fail at launch. The wall-time limit is not a credit or dollar cap.
 Each named agent has a role, team, repository, driver, and contact list.
 Planners can propose tasks only for approved contacts. A PM can assign only
 its own team's developers and QA. Tasks appear on the board for a human to
-start. On a successful web merge, the sample trigger queues an `ios-pm`
-run linked to the original task and SHA. No task starts just because a model
-reported success.
+start. No task starts just because a model reported success.
+
+Cross-repository handoffs are opt-in. A fresh workspace has `on_merge: {}`.
+To connect teams, add a named entry with `repo` (the source repository ID)
+and `planner` (a PM in another repository) to `on_merge`. A successful merge
+then queues a planning task linked to the original task and SHA. Use
+`brigade config apply` to apply your configuration, or
+`brigade config set /on_merge '{}'` to clear the rules in an existing workspace.
 
 To add another interactive CLI, add a named `harnesses` entry and corresponding
 `routing` profiles to the configuration, then select that driver on an agent.
@@ -109,6 +114,6 @@ permissions and Brigade does not type them into a busy terminal.
 256 KiB per file). `knowledge_propose` creates a pending entry; it does not
 change the search results. Use `brigade knowledge proposals` to read the text,
 then `brigade knowledge accept <id>` to commit it and rebuild the index.
-`brigade knowledge search "parity"` and `brigade reindex` are available from
+`brigade knowledge search "decisions"` and `brigade reindex` are available from
 the CLI. Do not select secrets or private documents you do not want to give
 to an external model.

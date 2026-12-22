@@ -351,23 +351,13 @@ impl Settings {
             }
         }
         doc_paths.sort();
-        let mut on_merge = BTreeMap::new();
-        if repos.contains_key("web") && repos.contains_key("ios") {
-            on_merge.insert(
-                "web-to-ios".into(),
-                MergeTrigger {
-                    repo: "web".into(),
-                    planner: "ios-pm".into(),
-                },
-            );
-        }
         Ok(Self {
             version: 1,
             repos,
             agents,
             routing,
             harnesses: BTreeMap::new(),
-            on_merge,
+            on_merge: BTreeMap::new(),
             max_runs: 4,
             max_minutes: 30,
             doc_paths,

@@ -124,13 +124,36 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn setup_does_not_connect_repositories_based_on_their_names() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["web", "ios"] {
+        let dir = temp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        git::git(&dir, &["init", "-b", "main"]).unwrap();
+    }
+    ok(temp.path(), &["init", "--driver", "demo", "--yes"]);
+    let cfg = Workspace::at(temp.path()).unwrap().load().unwrap();
+    assert_eq!(cfg.repos.len(), 2);
+    assert!(cfg.on_merge.is_empty());
+}
+
+#[test]
 fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
     let f = Fixture::new();
     let root = &f.ws.root;
-    let original = git::git(&root.join("web"), &["rev-parse", "HEAD"]).unwrap();
+    let original = git::git(&root.join("alpha"), &["rev-parse", "HEAD"]).unwrap();
     assert!(!cli(root, &["init", "--yes"]).status.success());
     assert_eq!(git::git(&f.ws.dir, &["status", "--porcelain"]).unwrap(), "");
-    let master = ok(root, &["ask", "Keep web and iOS in sync"])["id"]
+    ok(
+        root,
+        &[
+            "config",
+            "set",
+            "/on_merge",
+            "{notify: {repo: alpha, planner: beta-pm}}",
+        ],
+    );
+    let master = ok(root, &["ask", "Document the planned changes"])["id"]
         .as_i64()
         .unwrap();
     f.state(master, "done", true);
@@ -147,14 +170,14 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
             .as_i64()
             .unwrap()
     };
-    let (web, ios) = (task("web"), task("ios"));
-    for id in [web, ios] {
+    let (approved, obsolete) = (task("alpha"), task("beta"));
+    for id in [approved, obsolete] {
         ok(root, &["start", &id.to_string()]);
     }
     let board = ok(root, &["status", "--json"]);
     assert_eq!(board["live"].as_object().unwrap().len(), 2);
     let attach = || Request::Attach {
-        task: web,
+        task: approved,
         rows: 24,
         cols: 90,
     };
@@ -170,7 +193,7 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
         call(
             &f.ws,
             Request::Screen {
-                task: web,
+                task: approved,
                 lease: lease.clone(),
                 cols: 90,
                 rows: 24,
@@ -182,40 +205,49 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
             .contains("Type `inbox`")
             .then_some(())
     });
-    call(&f.ws, Request::Detach { task: web, lease }).unwrap();
+    call(
+        &f.ws,
+        Request::Detach {
+            task: approved,
+            lease,
+        },
+    )
+    .unwrap();
     ok(
         root,
         &[
             "cancel",
-            &ios.to_string(),
+            &obsolete.to_string(),
             "--reason",
             "Changed API contract",
         ],
     );
-    f.state(ios, "canceled", true);
-    assert!(f.ws.tree("ios", ios).exists());
-    assert!(
-        !cli(root, &["merge", &ios.to_string(), "--commit", &original])
-            .status
-            .success()
-    );
-    assert!(cli(root, &["attach", "web-dev", "--line", "finish"])
+    f.state(obsolete, "canceled", true);
+    assert!(f.ws.tree("beta", obsolete).exists());
+    assert!(!cli(
+        root,
+        &["merge", &obsolete.to_string(), "--commit", &original]
+    )
+    .status
+    .success());
+    assert!(cli(root, &["attach", "alpha-dev", "--line", "finish"])
         .status
         .success());
-    let submitted = f.state(web, "submitted", true);
+    let submitted = f.state(approved, "submitted", true);
     let sha = submitted["sha"].as_str().unwrap();
     assert_ne!(sha, original);
-    assert!(
-        !cli(root, &["merge", &web.to_string(), "--commit", &original])
-            .status
-            .success()
-    );
+    assert!(!cli(
+        root,
+        &["merge", &approved.to_string(), "--commit", &original]
+    )
+    .status
+    .success());
     ok(
         root,
         &[
             "config",
             "gate",
-            "web",
+            "alpha",
             "--",
             "git",
             "rev-parse",
@@ -223,11 +255,13 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
             "missing-brigade-ref",
         ],
     );
-    assert!(!cli(root, &["merge", &web.to_string(), "--commit", sha])
-        .status
-        .success());
+    assert!(
+        !cli(root, &["merge", &approved.to_string(), "--commit", sha])
+            .status
+            .success()
+    );
     assert_eq!(
-        git::git(&root.join("web"), &["rev-parse", "HEAD"]).unwrap(),
+        git::git(&root.join("alpha"), &["rev-parse", "HEAD"]).unwrap(),
         original
     );
     ok(
@@ -235,7 +269,7 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
         &[
             "config",
             "gate",
-            "web",
+            "alpha",
             "--",
             "git",
             "show",
@@ -244,24 +278,26 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
             "HEAD",
         ],
     );
-    let merged = ok(root, &["merge", &web.to_string(), "--commit", sha]);
+    let merged = ok(root, &["merge", &approved.to_string(), "--commit", sha]);
     assert_eq!(
-        git::git(&root.join("web"), &["rev-parse", "HEAD"]).unwrap(),
+        git::git(&root.join("alpha"), &["rev-parse", "HEAD"]).unwrap(),
         sha
     );
-    assert!(fs::read_to_string(root.join("web/demo.txt"))
+    assert!(fs::read_to_string(root.join("alpha/demo.txt"))
         .unwrap()
-        .contains("Keep web and iOS in sync"));
+        .contains("Document the planned changes"));
     let next = merged["queued"].as_array().unwrap();
     assert_eq!(next.len(), 1);
     assert_eq!(
         f.state(next[0].as_i64().unwrap(), "queued", true)["agent"],
-        "ios-pm"
+        "beta-pm"
     );
-    assert!(!cli(root, &["merge", &web.to_string(), "--commit", sha])
-        .status
-        .success());
-    let audit = ok(root, &["events", &web.to_string()]);
+    assert!(
+        !cli(root, &["merge", &approved.to_string(), "--commit", sha])
+            .status
+            .success()
+    );
+    let audit = ok(root, &["events", &approved.to_string()]);
     assert!(audit
         .as_array()
         .unwrap()
@@ -334,10 +370,10 @@ fn repository_scope_checks_both_sides_of_renames_and_protected_paths() {
 fn cancel_during_gate_blocks_merge_and_retains_work() {
     let f = Fixture::new();
     let root = &f.ws.root;
-    let base = git::git(&root.join("web"), &["rev-parse", "HEAD"]).unwrap();
+    let base = git::git(&root.join("alpha"), &["rev-parse", "HEAD"]).unwrap();
     let task = ok(
         root,
-        &["add", "web-dev", "Demo edit", "--scope", "demo.txt"],
+        &["add", "alpha-dev", "Demo edit", "--scope", "demo.txt"],
     )["id"]
         .as_i64()
         .unwrap();
@@ -348,7 +384,7 @@ fn cancel_during_gate_blocks_merge_and_retains_work() {
         &[
             "config",
             "gate",
-            "web",
+            "alpha",
             "--",
             exe.to_str().unwrap(),
             "--ignored",
@@ -390,10 +426,10 @@ fn cancel_during_gate_blocks_merge_and_retains_work() {
     assert!(!until(|| merge.try_wait().unwrap()).success());
     f.state(task, "canceled", true);
     assert_eq!(
-        git::git(&root.join("web"), &["rev-parse", "HEAD"]).unwrap(),
+        git::git(&root.join("alpha"), &["rev-parse", "HEAD"]).unwrap(),
         base
     );
-    assert!(f.ws.tree("web", task).join("demo.txt").is_file());
+    assert!(f.ws.tree("alpha", task).join("demo.txt").is_file());
     assert!(!ok(root, &["status", "--json"])["tasks"]
         .as_array()
         .unwrap()
@@ -420,7 +456,7 @@ fn custom_harness_is_scoped_and_can_query_knowledge() {
     cfg["harnesses"]["probe"] = serde_json::json!({"program":std::env::current_exe().unwrap(),
         "args":["--ignored","--exact","agent_contract_fixture","--nocapture"]});
     cfg["routing"]["probe"] = cfg["routing"]["demo"].clone();
-    cfg["agents"]["web-qa"]["driver"] = "probe".into();
+    cfg["agents"]["alpha-qa"]["driver"] = "probe".into();
     call(
         &f.ws,
         Request::Apply {
@@ -428,7 +464,7 @@ fn custom_harness_is_scoped_and_can_query_knowledge() {
         },
     )
     .unwrap();
-    let task = ok(root, &["add", "web-qa", "Exercise agent API"])["id"]
+    let task = ok(root, &["add", "alpha-qa", "Exercise agent API"])["id"]
         .as_i64()
         .unwrap();
     ok(root, &["start", &task.to_string()]);
@@ -474,7 +510,7 @@ fn agent_contract_fixture() {
         &ws,
         Request::Tool {
             call: Tool::KnowledgeSearch {
-                query: "parity".into(),
+                query: "decisions".into(),
             },
         },
     )
@@ -483,12 +519,12 @@ fn agent_contract_fixture() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|r| r["path"].as_str().unwrap().ends_with("parity.md")));
+        .any(|r| r["path"].as_str().unwrap().ends_with("workspace.md")));
     assert!(call(
         &ws,
         Request::Tool {
             call: Tool::MessageSend {
-                to: "ios-dev".into(),
+                to: "beta-dev".into(),
                 body: "QA note".into()
             }
         }
@@ -498,7 +534,7 @@ fn agent_contract_fixture() {
         &ws,
         Request::Tool {
             call: Tool::MessageSend {
-                to: "web-dev".into(),
+                to: "alpha-dev".into(),
                 body: "QA note".into(),
             },
         },
@@ -509,7 +545,7 @@ fn agent_contract_fixture() {
         Request::Tool {
             call: Tool::KnowledgePropose {
                 title: "Test cadence".into(),
-                body: "Run the parity suite nightly.".into(),
+                body: "Run the integration suite nightly.".into(),
             },
         },
     )

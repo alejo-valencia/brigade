@@ -13,7 +13,7 @@ use std::{
 
 pub fn create(path: &Path) -> Result<()> {
     fs::create_dir(path).context("demo needs a new directory with an existing parent")?;
-    for name in ["web", "ios"] {
+    for name in ["alpha", "beta"] {
         let dir = path.join(name);
         fs::create_dir(&dir)?;
         git::git(&dir, &["init", "-b", "main"])?;
@@ -22,8 +22,8 @@ pub fn create(path: &Path) -> Result<()> {
     }
     fs::create_dir(path.join("docs"))?;
     fs::write(
-        path.join("docs/parity.md"),
-        "# Parity\nThe web and iOS clients share the same feature acceptance criteria.\n",
+        path.join("docs/workspace.md"),
+        "# Workspace notes\nRecord shared decisions here so any team can find them.\n",
     )?;
     let ws = Workspace::at(path)?;
     let mut cfg = Settings::propose(&ws, Driver::Demo)?;
@@ -130,7 +130,7 @@ pub fn agent(config: &Path) -> Result<()> {
             .context("allowed agents")?
             .iter()
             .filter_map(Value::as_str)
-            .filter(|s| s.ends_with("-dev"))
+            .filter(|id| brief["directory"][*id]["role"] == "developer")
         {
             let proposed=client.tool("task_create",json!({"agent":agent,"title":format!("{}: {}",agent,task["title"].as_str().context("task title")?),"scope":"demo.txt"}))?;
             println!("Proposed task {} for {agent}", proposed["id"]);

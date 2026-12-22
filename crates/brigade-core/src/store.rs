@@ -259,8 +259,8 @@ impl Store {
             }
             let a = &s.agents[&tr.planner];
             let title = format!(
-                "Plan parity for {} after {} merged at {}: {}",
-                a.team, tr.repo, sha, t.title
+                "Plan follow-up for {} (rule {}): {} merged at {}: {}",
+                a.team, rule, tr.repo, sha, t.title
             );
             tx.execute("INSERT INTO tasks(parent,agent,team,repo,title,scope,profile,state) VALUES(?,?,?,?,?,'.',?,'queued')",
                 params![t.id,tr.planner,a.team,a.repo,title,serde_json::to_string(&Profile::Deep)?])?;

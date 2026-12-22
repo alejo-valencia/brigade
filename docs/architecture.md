@@ -33,7 +33,8 @@ Harnesses and project test tools are separate programs.
    No push, force-merge, automatic rebase or conflict resolution is performed.
 5. The SQLite transaction that marks a task merged also records `task.merged`
    and any matching planning tasks. The source-task/rule pair is unique.
-   A failed or canceled submission does not trigger parity work.
+   With no configured rule, a merge creates no follow-up task. Failed and
+   canceled submissions do not trigger follow-up work.
 6. Cancellation revokes run access, interrupts the session, then stops its
    managed process group or Job Object if needed. It does not undo previous
    filesystem writes. Failed, canceled, and submitted worktrees are retained.
@@ -83,7 +84,7 @@ commit approval, protected file history, knowledge review and merge-triggered
 handoffs. Two test functions are fixture executables: the parent tests launch
 them inside a gate or harness instead of running them directly.
 
-CI is configured for native Windows, macOS and Linux runs. A cross-build
-does not prove runtime behavior on a different OS. Live Copilot and Claude
+Run the suite natively on Windows, macOS and Linux before claiming runtime
+support on all three. A cross-build alone does not prove it. Live Copilot and Claude
 sessions require installed CLIs, a login, tool approvals, and a provider
 conformance pass before claiming parity; CI does not use paid accounts.

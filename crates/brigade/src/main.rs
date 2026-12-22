@@ -137,7 +137,7 @@ impl From<Tier> for Profile {
 #[derive(Subcommand)]
 enum ConfigCmd {
     Show,
-    /// Set a JSON pointer to a YAML value, e.g. /agents/web-dev/driver claude.
+    /// Set a JSON pointer to a YAML value, e.g. /max_runs 3.
     Set {
         pointer: String,
         value: String,

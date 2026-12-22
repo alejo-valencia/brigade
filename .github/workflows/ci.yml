@@ -1,22 +1,63 @@
 name: Rust workspace
-on: [push, pull_request]
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
 permissions:
   contents: read
 
+concurrency:
+  group: brigade-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  format:
+    name: Formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --all -- --check
+
   native:
+    name: Native (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup show
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: cargo build --locked --release -p brigade
+      - name: Lint all targets
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test the workspace
+        run: cargo test --locked --workspace
+      - name: Build and start the release CLI
+        run: cargo run --locked --release -p brigade -- --version
+
+  gate:
+    name: Brigade CI gate
+    needs: [format, native]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require formatting and every native job to pass
+        shell: bash
+        env:
+          FORMAT_RESULT: ${{ needs.format.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+        run: |
+          printf 'Formatting: %s\nNative matrix: %s\n' "$FORMAT_RESULT" "$NATIVE_RESULT"
+          [[ "$FORMAT_RESULT" == success && "$NATIVE_RESULT" == success ]]

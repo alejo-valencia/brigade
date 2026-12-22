@@ -10,6 +10,7 @@
 # The Rust control plane for parallel, multi-harness coding teams.
 
 <p align="center">
+  <a href="https://github.com/alejo-valencia/brigade/actions/workflows/ci.yml"><img alt="CI status on main" src="https://img.shields.io/github/actions/workflow/status/alejo-valencia/brigade/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;labelColor=253044"></a>
   <a href="Cargo.toml"><img alt="Developer preview: v0.1.0" src="https://img.shields.io/badge/preview-v0.1.0-C4532E?style=flat-square&amp;labelColor=253044"></a>
   <a href="rust-toolchain.toml"><img alt="Toolchain: stable Rust" src="https://img.shields.io/badge/Rust-stable-506477?style=flat-square&amp;logo=rust&amp;logoColor=white&amp;labelColor=253044"></a>
 </p>

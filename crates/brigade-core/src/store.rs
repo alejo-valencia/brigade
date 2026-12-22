@@ -12,8 +12,10 @@ use std::{fs, path::Path, time::Duration};
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Queued,
+    Preparing,
     Running,
     Submitted,
+    Publishing,
     Merged,
     Done,
     Canceled,
@@ -23,8 +25,10 @@ impl State {
     fn name(self) -> &'static str {
         match self {
             Self::Queued => "queued",
+            Self::Preparing => "preparing",
             Self::Running => "running",
             Self::Submitted => "submitted",
+            Self::Publishing => "publishing",
             Self::Merged => "merged",
             Self::Done => "done",
             Self::Canceled => "canceled",
@@ -59,6 +63,7 @@ impl Store {
           base TEXT, sha TEXT);
         CREATE TABLE IF NOT EXISTS runs(task INTEGER PRIMARY KEY REFERENCES tasks,driver TEXT NOT NULL,route TEXT NOT NULL,
           pid INTEGER NOT NULL, started INTEGER NOT NULL DEFAULT(unixepoch()), ended INTEGER);
+        CREATE TABLE IF NOT EXISTS target_baselines(task INTEGER PRIMARY KEY REFERENCES tasks,stamp TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,task INTEGER REFERENCES tasks,kind TEXT NOT NULL,
           detail TEXT NOT NULL, at INTEGER NOT NULL DEFAULT(unixepoch()));
         CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, source INTEGER NOT NULL REFERENCES tasks,
@@ -110,7 +115,7 @@ impl Store {
     pub fn start(
         &mut self,
         id: i64,
-        base: Option<&str>,
+        source: Option<(&str, &str)>,
         driver: &str,
         route: &str,
         pid: u32,
@@ -118,18 +123,27 @@ impl Store {
         let tx = self.0.transaction()?;
         ensure!(
             tx.execute(
-                "UPDATE tasks SET state='running',base=? WHERE id=? AND state='queued'",
-                params![base, id]
+                "UPDATE tasks SET state='running',base=? WHERE id=? AND state='preparing'",
+                params![source.map(|s| s.0), id]
             )? == 1,
-            "task not queued"
+            "task is no longer preparing"
         );
         tx.execute(
             "INSERT INTO runs(task,driver,route,pid) VALUES(?,?,?,?)",
             params![id, driver, route, pid],
         )?;
+        if let Some((_, stamp)) = source {
+            tx.execute(
+                "INSERT INTO target_baselines(task,stamp) VALUES(?,?)",
+                params![id, stamp],
+            )?;
+        }
         audit(&tx, id, "running", driver)?;
         tx.commit()?;
         Ok(())
+    }
+    pub fn target_baseline(&self, id: i64) -> Result<String> {
+        self.0.query_row("SELECT stamp FROM target_baselines WHERE task=?",[id],|r|r.get(0)).optional()?.context("missing isolated target baseline; start a new task and keep the legacy checkout for inspection")
     }
     pub fn change(
         &mut self,
@@ -178,6 +192,18 @@ impl Store {
         Ok(())
     }
     pub fn recover(&mut self) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute("INSERT INTO events(task,kind,detail) SELECT id,'failed','host interrupted during publication; inspect target HEAD before starting new work' FROM tasks WHERE state='publishing'",[])?;
+        tx.execute(
+            "UPDATE tasks SET state='failed' WHERE state='publishing'",
+            [],
+        )?;
+        tx.execute("INSERT INTO events(task,kind,detail) SELECT id,'failed','host interrupted while preparing a checkout; retained files were not reused' FROM tasks WHERE state='preparing'",[])?;
+        tx.execute(
+            "UPDATE tasks SET state='failed' WHERE state='preparing'",
+            [],
+        )?;
+        tx.commit()?;
         let pending = {
             let mut stmt = self
                 .0
@@ -246,7 +272,7 @@ impl Store {
         let tx = self.0.transaction()?;
         ensure!(
             tx.execute(
-                "UPDATE tasks SET state='merged' WHERE id=? AND state='submitted' AND sha=?",
+                "UPDATE tasks SET state='merged' WHERE id=? AND state='publishing' AND sha=?",
                 params![t.id, sha]
             )? == 1,
             "not the approved submission"

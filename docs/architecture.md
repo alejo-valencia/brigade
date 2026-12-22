@@ -13,9 +13,12 @@ Harnesses and project test tools are separate programs.
 
 ## What is enforced through Brigade
 
-1. A task has one named agent and at most one product repo. Multiple tasks
-   can run at once up to `max_runs`, in separate worktrees. Overlapping scopes
-   produce audit events; they are not filesystem locks.
+1. A task has one named agent and at most one product repo. Up to `max_runs`
+   can prepare or run concurrently. A repository-backed task gets a standalone
+   checkout at `.brigade/worktrees/<repo>/t-<id>` and a separate snapshot
+   directory of Git pack files. Each receives objects reachable from the assigned base. No
+   remotes, Git configuration, refs, hard links or object alternates are
+   copied from the operator checkout. Overlap events are advisory, not locks.
 2. A run receives a credential in its environment, not in its arguments.
    A private, temporary MCP configuration passes it to the bridge even when
    the harness filters the inherited environment. Normal run cleanup removes this file.
@@ -26,11 +29,32 @@ Harnesses and project test tools are separate programs.
 3. Attach acquires a single keyboard lease. Other clients cannot type into
    the session. Detach or heartbeat expiry releases the lease, not the task.
    PTY output supplies the preview; it never marks a task complete.
-4. `task_submit` records a commit, **not** an approval. The operator supplies
-   the same full SHA to `merge`. The daemon checks scope, tests that SHA in
-   a separate detached worktree, then rechecks state, scope and base while
-   serializing the merge. A cancellation during the gate blocks the merge.
-   No push, force-merge, automatic rebase or conflict resolution is performed.
+4. `task_submit` records a commit, **not** an approval. The run's MCP bridge
+   checks its own checkout and exports the committed delta as a Git pack. The
+   daemon imports object data, not worker Git commands or settings. In a
+   freshly initialized repository it checks the pack with `index-pack --strict`,
+   validates history and scope, and exports only the reachable delta. Only
+   pack data persists in the snapshot directory. SQLite holds the base SHA,
+   submitted SHA, and target settings fingerprint. Reviews and gates reconstruct
+   the snapshot; they never load configuration from the snapshot directory.
+   Further worker edits cannot change which object Brigade reviews.
+   `brigade review` shows the SHA and gate argv. `merge` requires both that
+   SHA and a matching, one-use review ID. The daemon runs the reviewed program
+   in an independent detached checkout. Before running tests it prepares a
+   promotion pack and records the materialized bytes (SHA-256), file types,
+   executable bits on Unix, and symlink targets. After the test it checks
+   that manifest and the detached HEAD without running Git in the gate.
+   A failed or timed-out gate keeps its process containment and temporary
+   checkout until teardown completes. Final publication is serialized per
+   target repository. The `submitted` to
+   `publishing` transition is the cancellation cutoff; no Git import or merge
+   holds the global host lock. Before merging, Brigade previews how the
+   target would check out changed files with its own attributes and settings,
+   and compares retained files with the tested bytes. A mismatch stops
+   publication. File collisions are checked before entering `publishing`,
+   and the merge itself refuses to overwrite ignored operator files.
+   No push, force-merge,
+   automatic rebase or conflict resolution is performed.
 5. The SQLite transaction that marks a task merged also records `task.merged`
    and any matching planning tasks. The source-task/rule pair is unique.
    With no configured rule, a merge creates no follow-up task. Failed and
@@ -43,18 +67,43 @@ The daemon expects exclusive ownership of its workspace state. Do not change
 the target checkout concurrently with a merge. Git and SQLite do not share a
 transaction: after a machine failure between fast-forward and audit commit,
 inspect the branch SHA and audit record; do not replay a merge blindly.
+After a host restart, an interrupted `publishing` task is marked failed for
+that inspection, not retried.
 
 ## Trust boundary
 
 **Run this preview only on repositories, harnesses and test commands you
 trust, under a non-administrator account.** It separates requests; it does
-not isolate hostile code running as your OS user. A linked worktree shares
-Git metadata with its parent. The human's home directory, credential store,
-and other local resources are not a sandbox. Native launchers and test gates
-use an environment allowlist; this does not remove access to credentials on disk.
+not isolate hostile code running as your OS user. Workers and gates no longer
+share the target's Git metadata or inherit its remote/credential-helper
+configuration. Launchers and gates use an environment allowlist, disable Git
+credential prompts, and skip global/system Git configuration by default.
+These are not filesystem permissions: a process running as the human can
+still access the human's home directory, credential store and Brigade files.
 Use a dedicated account or VM for unfamiliar repositories.
 
-Unix uses a private Unix-domain socket and POSIX PTYs/process groups. Windows
+This transfer method copies reachable base history into independent stores.
+It costs disk space and startup I/O; it is not a sparse clone. The worker's
+compressed submission is limited to 256 MiB. Use a full local repository
+without sparse checkout, skip-worktree entries, Git submodules, or tracked
+checkout filters (including Git LFS).
+Brigade rejects repository config includes, worktree redirects and custom
+filter/merge drivers. It separately reads the operator's effective Git policy
+(including system, global, conditional and branch settings) and refuses a
+target requiring signed-merge verification or nonempty branch merge options.
+It does not switch off signature verification to publish.
+It disables hooks for daemon Git operations and bounds each Git subprocess
+to 120 seconds. Changes to the target's Git settings or local attributes
+invalidate the task's baseline. Reviews bind the executable path and exact
+arguments, not the contents of external tools, dependencies or services.
+Use `./path` to approve a program from the tested commit rather than a
+program found on `PATH`.
+
+Unix uses a private Unix-domain socket and POSIX PTYs. It signals the owned
+process group while its directly spawned leader still pins the group ID.
+Other live groups in that terminal session remain quarantined (including
+their checkout and IPC restrictions) until they exit. Brigade does not kill
+processes discovered by a numeric PID scan. Windows
 uses a local named pipe, ConPTY, and a Job Object. A trusted Windows bootstrap
 waits for job assignment before starting the selected executable. Processes
 that leave managed containment and host crashes are outside the cancel
@@ -86,8 +135,11 @@ them inside a gate or harness instead of running them directly.
 
 The [Rust workspace workflow](../.github/workflows/ci.yml) checks pull
 requests to `main`, pushes to `main`, and merge-queue candidates. It checks
-formatting once. On Windows, macOS, and Linux it runs Clippy, the tests, and
-the release CLI (`--version`). It needs no provider account or secret.
+formatting once, then runs Clippy, the tests, and the release CLI (`--version`)
+on Windows, Linux, and a native Intel macOS runner. Manual runs and `v*`
+tags also run that same suite on an Apple Silicon macOS runner. The gate
+requires every scheduled platform to pass. No provider account or secret
+is needed.
 
 For merge protection, require a pull request and the **`Brigade CI gate`**
 check from GitHub Actions on the up-to-date commit. This single check reports

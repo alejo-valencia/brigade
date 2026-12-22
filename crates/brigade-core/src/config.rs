@@ -45,6 +45,16 @@ impl Workspace {
             .join(repo)
             .join(format!("t-{id}"))
     }
+    pub fn run_dir(&self, id: i64) -> PathBuf {
+        self.dir.join("run").join(format!("t-{id}"))
+    }
+    pub fn review_store(&self, id: i64) -> PathBuf {
+        // Already ignored in both existing and new workspaces. Separate sealed
+        // object data from the bridge's incoming uploads and live credentials.
+        self.dir
+            .join("worktrees/.snapshots")
+            .join(format!("t-{id}"))
+    }
     pub fn init(&self, s: &Settings) -> Result<()> {
         s.validate(self)?;
         fs::create_dir(&self.dir)

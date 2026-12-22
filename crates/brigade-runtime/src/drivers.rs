@@ -18,7 +18,7 @@ pub fn launch(
     key: &str,
 ) -> Result<(CommandBuilder, TempPath)> {
     let exe = std::env::current_exe()?;
-    let run = ws.dir.join("run").join(format!("t-{}", task.id));
+    let run = ws.run_dir(task.id);
     fs::create_dir_all(&run)?;
     // Some MCP clients sanitize the environment. Configure the bridge explicitly
     // in a private run file; the command line contains its path, never the key.
@@ -141,4 +141,7 @@ pub(crate) fn minimal_env(cmd: &mut CommandBuilder) {
             cmd.env(name, v);
         }
     }
+    cmd.env("GIT_CONFIG_GLOBAL", brigade_core::git::NULL_CONFIG);
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
 }

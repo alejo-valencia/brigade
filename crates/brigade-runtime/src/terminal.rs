@@ -180,10 +180,23 @@ impl Session {
     }
     pub fn stop(&mut self) -> Result<()> {
         if !self.stopped {
+            // Only signal the original group while its directly owned, unreaped
+            // leader still pins the numeric identity. Never signal a scanned PID.
+            #[cfg(unix)]
+            if self.child.try_wait()?.is_none() {
+                self.tree.stop()?;
+            }
+            #[cfg(windows)]
             self.tree.stop()?;
             self.stopped = true;
         }
         Ok(())
+    }
+    pub(crate) fn stop_and_reaped(&mut self) -> Result<bool> {
+        // A shell may move a child to another process group in the same PTY
+        // session. Retry the session drain until that entire authority is gone.
+        self.stop()?;
+        Ok(self.child.try_wait()?.is_some() && self.tree.empty()?)
     }
     pub fn request_stop(&mut self) -> Result<()> {
         if self.interrupt_at.is_none() {
@@ -290,14 +303,103 @@ impl Drop for Session {
 }
 #[cfg(unix)]
 mod os {
-    use anyhow::{ensure, Result};
+    use anyhow::{ensure, Context, Result};
+
+    #[cfg(target_os = "linux")]
+    fn process_ids() -> Result<Vec<libc::pid_t>> {
+        let mut ids = Vec::new();
+        for entry in std::fs::read_dir("/proc")? {
+            let name = entry?.file_name();
+            if let Some(pid) = name
+                .to_str()
+                .and_then(|n| n.parse::<libc::pid_t>().ok())
+                .filter(|p| *p > 1)
+            {
+                ids.push(pid);
+            }
+        }
+        Ok(ids)
+    }
+    #[cfg(target_os = "macos")]
+    fn process_ids() -> Result<Vec<libc::pid_t>> {
+        // PROC_UID_ONLY (sys/proc_info.h); callers with another UID cannot
+        // authenticate to the local socket. Do not inspect unrelated users.
+        const PROC_UID_ONLY: u32 = 4;
+        let uid = unsafe { libc::geteuid() };
+        let count = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+        ensure!(
+            count > 0,
+            "cannot enumerate processes to drain the terminal session"
+        );
+        let mut ids =
+            vec![0 as libc::pid_t; count as usize / std::mem::size_of::<libc::pid_t>() + 64];
+        loop {
+            let n = unsafe {
+                libc::proc_listpids(
+                    PROC_UID_ONLY,
+                    uid,
+                    ids.as_mut_ptr().cast(),
+                    std::mem::size_of_val(ids.as_slice()).try_into()?,
+                )
+            };
+            ensure!(
+                n > 0,
+                "cannot enumerate processes to drain the terminal session"
+            );
+            if (n as usize) < std::mem::size_of_val(ids.as_slice()) {
+                ids.truncate(n as usize / std::mem::size_of::<libc::pid_t>());
+                ids.retain(|p| *p > 1);
+                return Ok(ids);
+            }
+            ids.resize(ids.len() * 2, 0);
+        }
+    }
     pub(super) struct Tree(libc::pid_t);
+
+    #[cfg(target_os = "macos")]
+    fn exited_process(pid: libc::pid_t) -> Result<bool> {
+        let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+        let size = i32::try_from(std::mem::size_of_val(&info))?;
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDT_SHORTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdshortinfo).cast(),
+                size,
+            )
+        };
+        if n == size {
+            return Ok(info.pbsi_status == libc::SZOMB);
+        }
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::ESRCH) {
+            Ok(true)
+        } else {
+            Err(e).context("read process lifecycle during session teardown")
+        }
+    }
+    #[cfg(target_os = "linux")]
+    fn exited_process(pid: libc::pid_t) -> Result<bool> {
+        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e.into()),
+        };
+        let end = stat
+            .iter()
+            .rposition(|b| *b == b')')
+            .context("malformed process lifecycle record")?;
+        Ok(matches!(stat.get(end + 2), Some(b'Z' | b'X')))
+    }
     impl Tree {
         pub(super) fn bind(pid: u32) -> Result<Self> {
             let pid = libc::pid_t::try_from(pid)?;
             ensure!(
-                pid > 1 && unsafe { libc::getpgid(pid) } == pid,
-                "child has no dedicated process group"
+                pid > 1
+                    && unsafe { libc::getpgid(pid) } == pid
+                    && unsafe { libc::getsid(pid) } == pid,
+                "child has no dedicated terminal session and process group"
             );
             Ok(Self(pid))
         }
@@ -309,13 +411,41 @@ mod os {
             Ok(sid == self.0)
         }
         pub(super) fn stop(&self) -> Result<()> {
-            if unsafe { libc::killpg(self.0, libc::SIGKILL) } < 0 {
+            if self.member(self.0)? && unsafe { libc::killpg(self.0, libc::SIGKILL) } < 0 {
                 let e = std::io::Error::last_os_error();
-                if e.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(e.into());
+                if e.raw_os_error() != Some(libc::ESRCH)
+                    && !(e.raw_os_error() == Some(libc::EPERM) && !self.member(self.0)?)
+                {
+                    return Err(e).context("stop terminal process group");
                 }
             }
             Ok(())
+        }
+        pub(super) fn empty(&self) -> Result<bool> {
+            for pid in process_ids()? {
+                if self.member(pid)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        fn member(&self, pid: libc::pid_t) -> Result<bool> {
+            let sid = unsafe { libc::getsid(pid) };
+            if sid >= 0 {
+                return if sid == self.0 {
+                    Ok(!exited_process(pid)?)
+                } else {
+                    Ok(false)
+                };
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ESRCH)
+                || (e.raw_os_error() == Some(libc::EPERM) && exited_process(pid)?)
+            {
+                Ok(false)
+            } else {
+                Err(e).context("determine live session membership")
+            }
         }
     }
 }
@@ -328,8 +458,10 @@ mod os {
         System::{
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-                JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
             Threading::{
                 OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
@@ -385,6 +517,19 @@ mod os {
         }
         pub(super) fn stop(&self) -> Result<()> {
             ok(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) })
+        }
+        pub(super) fn empty(&self) -> Result<bool> {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            ok(unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                )
+            })?;
+            Ok(info.ActiveProcesses == 0)
         }
     }
 }

@@ -15,9 +15,9 @@
   <a href="rust-toolchain.toml"><img alt="Toolchain: stable Rust" src="https://img.shields.io/badge/Rust-stable-506477?style=flat-square&amp;logo=rust&amp;logoColor=white&amp;labelColor=253044"></a>
 </p>
 
-Open a folder of Git repositories, give the **Master Agent** a goal, and watch your team work from one terminal. Each worker has its own worktree. Step into a session to steer it, then detach while it keeps running.
+Open a folder of Git repositories, give the **Master Agent** a goal, and watch your team work from one terminal. Each worker gets an independent Git checkout with no remote. Step into a session to steer it, then detach while it keeps running.
 
-**Use trusted repositories and harnesses.** This preview runs agents as your OS user. A worktree keeps edits separate; it is not a security sandbox.
+**Use trusted repositories and harnesses.** This preview runs agents as your OS user. Separate Git stores are not an OS sandbox.
 
 **You define the workflow.** Choose the agents, their harnesses, and which tasks to start. Repositories stay independent unless you configure a rule that connects them.
 
@@ -42,6 +42,6 @@ The wizard lets you choose repositories, a harness, and shared Markdown files. I
 
 **3. Give your team a goal.** Press <kbd>a</kbd> to ask the Master Agent for a plan. Select a queued task and press <kbd>s</kbd> to start it. Press <kbd>Enter</kbd> to step into a live worker, or <kbd>Ctrl</kbd> + <kbd>]</kbd> to detach. Setup uses no model credits; live sessions use your provider account.
 
-Before merging, configure your test command with `brigade config gate <repo> -- <command>`. Review the worker’s change and pass its full commit SHA to `brigade merge <id> --commit <sha>`. Brigade tests that commit before merging locally. It never pushes.
+Set the test command with `brigade config gate <repo> -- <command>`. When a worker submits a change, run `brigade review <id> --diff` to inspect the patch, commit SHA, and test command. Approve them with `brigade merge <id> --commit <sha> --review <review-id>`. Changing the test command requires a fresh review. Brigade merges locally and never pushes.
 
 [Workspace guide](docs/workspace.md) · [Architecture and trust limits](docs/architecture.md) · [Brand portrait](docs/assets/brigade-portrait.svg)

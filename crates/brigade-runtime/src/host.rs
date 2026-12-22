@@ -10,13 +10,37 @@ use brigade_core::{
     store::{State, Store, Task},
 };
 use serde_json::{json, Value};
+mod gate;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::PathBuf,
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct MergePlan {
+    task: i64,
+    repo: String,
+    target: PathBuf,
+    branch: String,
+    base: String,
+    commit: String,
+    scope: String,
+    gate: Vec<String>,
+    #[serde(skip)]
+    snapshot: PathBuf,
+    #[serde(skip)]
+    target_stamp: String,
+}
+#[derive(Clone, serde::Serialize)]
+struct Review {
+    review: String,
+    executable: gate::Executable,
+    #[serde(flatten)]
+    plan: MergePlan,
+}
 
 pub(crate) struct Host {
     ws: Workspace,
@@ -24,9 +48,13 @@ pub(crate) struct Host {
     db: Store,
     key: String,
     sessions: BTreeMap<i64, Session>,
+    preparing: BTreeSet<i64>,
     retiring: BTreeMap<i64, Instant>,
     checking: BTreeSet<i64>,
-    gates: BTreeMap<i64, Session>,
+    gates: BTreeMap<i64, gate::GateSession>,
+    receiving: BTreeSet<i64>,
+    reviews: BTreeMap<i64, Review>,
+    publish_locks: BTreeMap<PathBuf, Arc<Mutex<()>>>,
     pub closing: bool,
 }
 impl Host {
@@ -41,16 +69,20 @@ impl Host {
             db,
             key,
             sessions: BTreeMap::new(),
+            preparing: BTreeSet::new(),
             retiring: BTreeMap::new(),
             checking: BTreeSet::new(),
             gates: BTreeMap::new(),
+            receiving: BTreeSet::new(),
+            reviews: BTreeMap::new(),
+            publish_locks: BTreeMap::new(),
             closing: false,
         })
     }
     fn caller(&self, key: &str, pid: u32) -> Result<Option<i64>> {
         for gate in self.gates.values() {
             ensure!(
-                !gate.contains(pid)?,
+                !gate.process.contains(pid)?,
                 "test gates have no control-plane authority"
             );
         }
@@ -86,14 +118,14 @@ impl Host {
         });
         self.db.create(parent, agent, a, title, scope, &profile)
     }
-    fn start(&mut self, id: i64) -> Result<()> {
+    fn reserve(&mut self, id: i64) -> Result<Task> {
         ensure!(
-            self.sessions.len() < self.cfg.max_runs,
+            self.sessions.len() + self.preparing.len() < self.cfg.max_runs,
             "concurrent run limit reached"
         );
         let t = self.db.task(id)?;
         ensure!(t.state == State::Queued, "task is not queued");
-        for other in self.sessions.keys() {
+        for other in self.sessions.keys().chain(&self.preparing) {
             let active = self.db.task(*other)?;
             ensure!(
                 t.agent != active.agent,
@@ -108,39 +140,25 @@ impl Host {
                 )?;
             }
         }
-        if let Err(e) = self.spawn(&t) {
-            self.db
-                .change(id, &[State::Queued], State::Failed, &format!("{e:#}"), None)?;
-            return Err(e);
-        }
-        Ok(())
+        self.db.change(
+            id,
+            &[State::Queued],
+            State::Preparing,
+            "preparing independent Git stores",
+            None,
+        )?;
+        self.preparing.insert(id);
+        Ok(t)
     }
-    fn spawn(&mut self, t: &Task) -> Result<()> {
+    fn launch(&mut self, t: &Task, cwd: &Path, source: Option<(&str, &str)>) -> Result<()> {
         let a = &self.cfg.agents[&t.agent];
-        let (cwd, base) = if let Some(repo) = &t.repo {
-            let spec = &self.cfg.repos[repo];
-            let repo_root = self.ws.root.join(&spec.path);
-            let base = git::base(&repo_root, &spec.branch)?;
-            let dest = self.ws.tree(repo, t.id);
-            git::worktree(&repo_root, &dest, t.id, &base)?;
-            (dest, Some(base))
-        } else {
-            let dest = self
-                .ws
-                .dir
-                .join("run")
-                .join(format!("t-{}", t.id))
-                .join("planning");
-            fs::create_dir_all(&dest)?;
-            (dest, None)
-        };
         let route = self.cfg.route(&a.driver, &t.profile)?;
         let key = uuid::Uuid::new_v4().to_string();
-        let (cmd, mcp) = drivers::launch(&self.ws, &self.cfg, a, t, route, &cwd, &key)?;
+        let (cmd, mcp) = drivers::launch(&self.ws, &self.cfg, a, t, route, cwd, &key)?;
         let session = Session::spawn(cmd, key, Some(mcp))?;
         self.db.start(
             t.id,
-            base.as_deref(),
+            source,
             a.driver.id(),
             &serde_json::to_string(route)?,
             session.pid,
@@ -160,26 +178,7 @@ impl Host {
             self.retiring.insert(t.id, Instant::now());
             return Ok(json!({"state":"done"}));
         }
-        let dir = self
-            .ws
-            .tree(t.repo.as_ref().context("missing repository")?, t.id);
-        git::clean(&dir)?;
-        let sha = git::git(&dir, &["rev-parse", "HEAD"])?;
-        git::check_scope(
-            &dir,
-            t.base.as_deref().context("missing base")?,
-            &sha,
-            &t.scope,
-        )?;
-        self.db.change(
-            t.id,
-            &[State::Running],
-            State::Submitted,
-            "commit submitted for operator review",
-            Some(&sha),
-        )?;
-        self.retiring.insert(t.id, Instant::now());
-        Ok(json!({"state":"submitted","sha":sha}))
+        bail!("developer submissions must transfer the commit through the Brigade MCP bridge")
     }
     fn tool(&mut self, id: i64, call: Tool) -> Result<Value> {
         let t = self.db.task(id)?;
@@ -265,16 +264,22 @@ impl Host {
         );
         self.db.change(
             id,
-            &[State::Queued, State::Running, State::Submitted],
+            &[
+                State::Queued,
+                State::Preparing,
+                State::Running,
+                State::Submitted,
+            ],
             State::Canceled,
             reason,
             None,
         )?;
+        self.reviews.remove(&id);
         if let Some(run) = self.sessions.get_mut(&id) {
             run.request_stop()?;
         }
         if let Some(gate) = self.gates.get_mut(&id) {
-            gate.stop()?;
+            gate.process.stop()?;
         }
         Ok(json!({"id":id,"state":"canceled","worktree":"retained"}))
     }
@@ -286,7 +291,31 @@ impl Host {
                 eprintln!("task {id} supervision error: {e:#}");
             }
         }
+        // A cleanup error fails the merge, but must not drop the containment
+        // or checkout while any gate process might still be alive.
+        let draining: Vec<_> = self
+            .gates
+            .keys()
+            .filter(|id| !self.checking.contains(id))
+            .copied()
+            .collect();
+        for id in draining {
+            if let Err(e) = self.reap_gate(id) {
+                eprintln!("gate {id} still quarantined: {e:#}");
+            }
+        }
         Ok(())
+    }
+    fn reap_gate(&mut self, id: i64) -> Result<bool> {
+        let gate = self
+            .gates
+            .get_mut(&id)
+            .context("missing gate containment")?;
+        if !gate.process.stop_and_reaped()? {
+            return Ok(false);
+        }
+        self.gates.remove(&id);
+        Ok(true)
     }
     fn poll_run(&mut self, id: i64) -> Result<()> {
         let run = self.sessions.get_mut(&id).expect("live id");
@@ -325,6 +354,17 @@ impl Host {
     }
     pub(crate) fn shutdown(&mut self) -> Result<()> {
         self.closing = true;
+        for id in &self.preparing {
+            if self.db.task(*id)?.state == State::Preparing {
+                self.db.change(
+                    *id,
+                    &[State::Preparing],
+                    State::Canceled,
+                    "host shutting down during checkout preparation",
+                    None,
+                )?;
+            }
+        }
         for id in self.sessions.keys().copied().collect::<Vec<_>>() {
             if self.db.task(id)?.state == State::Running {
                 self.db.change(
@@ -341,18 +381,26 @@ impl Host {
                 .stop()?;
         }
         for gate in self.gates.values_mut() {
-            gate.stop()?;
+            gate.process.stop()?;
         }
         Ok(())
     }
     pub(crate) fn finished(&self) -> bool {
-        self.closing && self.sessions.is_empty() && self.checking.is_empty()
+        self.closing && self.idle()
     }
-    fn apply(&mut self, s: Settings) -> Result<Value> {
+    fn idle(&self) -> bool {
+        self.sessions.is_empty()
+            && self.gates.is_empty()
+            && self.preparing.is_empty()
+            && self.checking.is_empty()
+            && self.receiving.is_empty()
+    }
+    fn apply(&mut self, s: Settings, pid: u32) -> Result<Value> {
         ensure!(
-            self.sessions.is_empty() && self.checking.is_empty(),
+            self.idle(),
             "finish live runs and gates before replacing configuration"
         );
+        let mut changed_gates = Vec::new();
         for t in self
             .db
             .tasks()?
@@ -377,10 +425,29 @@ impl Host {
                     "pending task {} uses repository {r}",
                     t.id
                 );
+                let new = &s.repos[r];
+                if t.state == State::Submitted && old.gate != new.gate {
+                    changed_gates.push((
+                        t.id,
+                        json!({"operator_pid":pid,"old":old.gate,"new":new.gate}),
+                    ));
+                }
             }
         }
         self.ws.save(&s)?;
         self.cfg = s;
+        for (id, change) in changed_gates {
+            let previous = self.reviews.remove(&id);
+            self.db.event(id, "gate.changed", &change.to_string())?;
+            if let Some(previous) = previous {
+                self.db.event(
+                    id,
+                    "review.invalidated",
+                    &json!({"review":previous.review,"reason":"gate changed","operator_pid":pid})
+                        .to_string(),
+                )?;
+            }
+        }
         Ok(json!({"indexed":self.db.reindex(&self.ws,&self.cfg)?}))
     }
     fn session(&mut self, id: i64) -> Result<&mut Session> {
@@ -388,14 +455,14 @@ impl Host {
             .get_mut(&id)
             .context("session has ended or has not started")
     }
-    fn operate(&mut self, op: Request) -> Result<Value> {
+    fn operate(&mut self, op: Request, pid: u32) -> Result<Value> {
         match op {
             Request::Config => Ok(serde_json::to_value(&self.cfg)?),
-            Request::Apply { settings } => self.apply(*settings),
+            Request::Apply { settings } => self.apply(*settings, pid),
             Request::Gate { repo, command } => {
                 let mut cfg = self.cfg.clone();
                 cfg.repos.get_mut(&repo).context("unknown repository")?.gate = command;
-                self.apply(cfg)
+                self.apply(cfg, pid)
             }
             Request::Reindex => Ok(json!({"indexed":self.db.reindex(&self.ws,&self.cfg)?})),
             Request::Knowledge { query } => Ok(json!(self.db.search(&query)?)),
@@ -408,7 +475,7 @@ impl Host {
             Request::Status => {
                 let live:BTreeMap<_,_>=self.sessions.iter().map(|(id,r)|(*id,json!({"pid":r.pid,"attached":r.attached(),"elapsed_s":r.since.elapsed().as_secs(),"preview":r.tail()}))).collect();
                 Ok(
-                    json!({"workspace":self.ws.root,"agents":self.cfg.agents,"tasks":self.db.tasks()?,"live":live}),
+                    json!({"workspace":self.ws.root,"agents":self.cfg.agents,"tasks":self.db.tasks()?,"live":live,"preparing":self.preparing}),
                 )
             }
             Request::Add {
@@ -417,15 +484,6 @@ impl Host {
                 scope,
                 profile,
             } => Ok(json!({"id":self.add(None,&agent,&title,&scope,profile)?,"state":"queued"})),
-            Request::Ask { goal } => {
-                let id = self.add(None, "master", &goal, ".", Some(Profile::Deep))?;
-                self.start(id)?;
-                Ok(json!({"id":id,"agent":"master"}))
-            }
-            Request::Start { task } => {
-                self.start(task)?;
-                Ok(json!({"id":task,"state":"running"}))
-            }
             Request::Events { task } => Ok(json!(self.db.events(task)?)),
             Request::Cancel { task, reason } => self.cancel(task, &reason),
             Request::Attach { task, cols, rows } => {
@@ -449,44 +507,66 @@ impl Host {
             }
             Request::Down => {
                 ensure!(
-                    self.sessions.is_empty() && self.checking.is_empty(),
+                    self.idle(),
                     "live sessions or gates remain; finish or cancel them first"
                 );
                 self.closing = true;
                 Ok(json!({"host":"stopping"}))
             }
-            Request::Tool { .. } => bail!("agent tool requires a live run"),
-            Request::Merge { .. } => bail!("internal dispatch error"),
+            Request::Tool { .. } | Request::SubmitPack { .. } => {
+                bail!("agent tool requires a live run")
+            }
+            Request::Merge { .. }
+            | Request::Review { .. }
+            | Request::Start { .. }
+            | Request::Ask { .. } => {
+                bail!("internal dispatch error")
+            }
         }
     }
-    fn candidate(&self, id: i64, commit: &str) -> Result<(PathBuf, Task)> {
+    fn candidate(&self, id: i64) -> Result<(MergePlan, Task)> {
+        ensure!(
+            !self.gates.contains_key(&id),
+            "previous gate has not yet terminated"
+        );
         let t = self.db.task(id)?;
         ensure!(
-            t.state == State::Submitted && t.sha.as_deref() == Some(commit),
-            "not the submitted commit for task {id}"
+            t.state == State::Submitted,
+            "task {id} is not an eligible submission"
         );
         ensure!(
             !self.sessions.contains_key(&id),
             "waiting for submitted session to exit; retry shortly"
         );
         let name = t.repo.as_ref().context("not a coding task")?;
-        let repo = &self.cfg.repos[name];
+        let repo = self
+            .cfg
+            .repos
+            .get(name)
+            .context("submission repository is not configured")?;
         let dir = self.ws.root.join(&repo.path);
-        ensure!(
-            git::base(&dir, &repo.branch)? == t.base.as_deref().context("missing base")?,
-            "target moved; re-plan the task"
-        );
-        git::check_scope(
-            &dir,
-            t.base.as_deref().context("missing base")?,
-            commit,
-            &t.scope,
-        )?;
+        let vault = self.ws.review_store(id);
+        let base = t.base.as_deref().context("missing base")?;
+        let commit = t.sha.as_deref().context("missing submitted commit")?;
         ensure!(
             !repo.gate.is_empty(),
             "no test gate; use `brigade config gate` before merging"
         );
-        Ok((dir, t))
+        Ok((
+            MergePlan {
+                task: id,
+                repo: name.clone(),
+                target: dir,
+                branch: repo.branch.clone(),
+                base: base.into(),
+                commit: commit.into(),
+                scope: t.scope.clone(),
+                gate: repo.gate.clone(),
+                snapshot: vault,
+                target_stamp: self.db.target_baseline(id)?,
+            },
+            t,
+        ))
     }
 }
 fn overlaps(a: &str, b: &str) -> bool {
@@ -497,10 +577,104 @@ fn overlaps(a: &str, b: &str) -> bool {
         || b.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
 }
 
+fn start(shared: &Arc<Mutex<Host>>, mut host: MutexGuard<Host>, id: i64) -> Result<Value> {
+    let task = host.reserve(id)?;
+    let ws = host.ws.clone();
+    let spec = task
+        .repo
+        .as_ref()
+        .map(|name| (name.clone(), host.cfg.repos[name].clone()));
+    drop(host);
+    // Copy history without holding the scheduler lock. Cancellation still wins
+    // if it arrives before the prepared checkout becomes a live process.
+    let checkout = (|| -> Result<_> {
+        if let Some((name, spec)) = spec {
+            let source = ws.root.join(spec.path);
+            let base = git::base(&source, &spec.branch)?;
+            let dest = ws.tree(&name, id);
+            let stamp = git::prepare_task(
+                &source,
+                &dest,
+                &ws.review_store(id),
+                id,
+                &spec.branch,
+                &base,
+            )?;
+            Ok((dest, Some((base, stamp))))
+        } else {
+            let dest = ws.run_dir(id).join("planning");
+            fs::create_dir_all(&dest)?;
+            Ok((dest, None))
+        }
+    })();
+    let mut h = shared.lock().expect("host lock");
+    h.preparing.remove(&id);
+    ensure!(
+        !h.closing && h.db.task(id)?.state == State::Preparing,
+        "task canceled during preparation"
+    );
+    if let Err(e) = checkout.and_then(|(dir, source)| {
+        h.launch(
+            &task,
+            &dir,
+            source
+                .as_ref()
+                .map(|(base, stamp)| (base.as_str(), stamp.as_str())),
+        )
+    }) {
+        h.db.change(
+            id,
+            &[State::Preparing],
+            State::Failed,
+            &format!("{e:#}"),
+            None,
+        )?;
+        return Err(e);
+    }
+    Ok(json!({"id":id,"agent":task.agent,"state":"running"}))
+}
+
 pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Result<Value> {
     let mut h = shared.lock().expect("host lock");
     ensure!(!h.closing, "host is stopping");
     if let Some(id) = h.caller(&env.key, pid)? {
+        if let Request::SubmitPack { commit, upload } = &env.request {
+            let task = h.db.task(id)?;
+            ensure!(
+                h.cfg.agents[&task.agent].role == Role::Developer,
+                "only developers submit commits"
+            );
+            let base = task.base.context("missing task base")?;
+            let vault = h.ws.review_store(id);
+            let path = h.ws.run_dir(id).join(crate::ipc::upload_name(*upload));
+            ensure!(h.receiving.insert(id), "submission already in progress");
+            drop(h);
+            let result = git::accept_submission(&vault, &path, &base, commit, &task.scope);
+            let mut h = shared.lock().expect("host lock");
+            h.receiving.remove(&id);
+            if let Err(e) = result {
+                h.db.event(id, "tool.rejected", &format!("{e:#}"))?;
+                return Err(e);
+            }
+            if h.closing || h.db.task(id)?.state != State::Running {
+                h.db.event(
+                    id,
+                    "submission.discarded",
+                    "task canceled or ended during object transfer",
+                )?;
+                fs::remove_file(vault.join("submitted.pack"))?;
+                bail!("submission withdrawn during transfer");
+            }
+            h.db.change(
+                id,
+                &[State::Running],
+                State::Submitted,
+                "isolated commit snapshot ready for review",
+                Some(commit),
+            )?;
+            h.retiring.insert(id, Instant::now());
+            return Ok(json!({"state":"submitted","sha":commit}));
+        }
         let Request::Tool { call } = env.request else {
             h.db.event(id, "policy.denied", "operator-only action")?;
             bail!("operator-only action")
@@ -511,82 +685,57 @@ pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Re
         }
         return res;
     }
-    let Request::Merge { task, commit } = env.request else {
-        return h.operate(env.request);
+    let (task, commit, review) = match env.request {
+        Request::Review { task, diff } => return gate::inspect(shared, h, task, diff, pid),
+        Request::Start { task } => return start(shared, h, task),
+        Request::Ask { goal } => {
+            let id = h.add(None, "master", &goal, ".", Some(Profile::Deep))?;
+            return start(shared, h, id);
+        }
+        Request::Merge {
+            task,
+            commit,
+            review,
+        } => (task, commit, review),
+        other => return h.operate(other, pid),
     };
-    let (dir, t) = h.candidate(task, &commit)?;
-    let repo = h.cfg.repos[t.repo.as_ref().context("missing repo")?].clone();
     ensure!(!h.checking.contains(&task), "gate already in progress");
+    let (plan, t) = h.candidate(task)?;
+    if plan.commit != commit
+        || !h
+            .reviews
+            .get(&task)
+            .is_some_and(|r| r.review == review && r.plan == plan)
+    {
+        h.db.event(
+            task,
+            "approval.rejected",
+            &format!("commit or review ID did not match; operator PID {pid}"),
+        )?;
+        bail!("stale or mismatched approval; inspect `brigade review {task}` and approve its commit and review ID")
+    }
+    let approved = h.reviews.remove(&task).context("missing gate review")?;
     h.db.event(
         task,
         "gate.started",
-        &json!({"approved_commit":commit,"command":repo.gate}).to_string(),
+        &json!({"approved_commit":commit,"review":review,"command":plan.gate,"executable":approved.executable,"operator_pid":pid})
+            .to_string(),
     )?;
     h.checking.insert(task);
     drop(h);
-    // Operators can still cancel while tests are running. Recheck inside the same
-    // critical section as the merge; a passing test alone never grants authority.
-    let checked = git::test_commit(&dir, &commit, |checkout| {
-        let (program, args) = repo.gate.split_first().context("missing gate command")?;
-        let mut cmd = portable_pty::CommandBuilder::new(program);
-        drivers::minimal_env(&mut cmd);
-        for (name, value) in [
-            ("CI", "true"),
-            ("TERM", "dumb"),
-            ("PAGER", "cat"),
-            ("GIT_PAGER", "cat"),
-            ("GIT_TERMINAL_PROMPT", "0"),
-        ] {
-            cmd.env(name, value);
-        }
-        cmd.args(args);
-        cmd.cwd(checkout);
-        let limit = {
-            let mut h = shared.lock().expect("host lock");
-            ensure!(
-                !h.closing && h.db.task(task)?.state == State::Submitted,
-                "submission withdrawn or host stopping"
-            );
-            h.gates
-                .insert(task, Session::spawn(cmd, String::new(), None)?);
-            Duration::from_secs(u64::from(h.cfg.max_minutes) * 60)
-        };
-        let result = (|| {
-            loop {
-                let mut h = shared.lock().expect("host lock");
-                let gate = h.gates.get_mut(&task).context("gate no longer running")?;
-                if let Some(s) = gate.exited()? {
-                    ensure!(
-                        s.success(),
-                        "test gate {program:?} failed ({}): {}",
-                        s.exit_code(),
-                        gate.tail()
-                    );
-                    break;
-                }
-                ensure!(gate.since.elapsed() < limit, "test gate timed out");
-                drop(h);
-                std::thread::sleep(Duration::from_millis(40));
-            }
-            Ok(())
-        })();
-        // Stop/reap BEFORE removing this gate's checkout, including on timeout.
-        shared.lock().expect("host lock").gates.remove(&task);
-        result
-    });
+    let finish = gate::publish(shared, &plan, &approved.executable, pid);
     let mut h = shared.lock().expect("host lock");
     h.checking.remove(&task);
-    let finish = checked.and_then(|_| {
-        ensure!(!h.closing, "host stopping; refusing merge");
-        let (_, current) = h.candidate(task, &commit)?;
-        git::fast_forward(
-            &dir,
-            &repo.branch,
-            current.base.as_deref().context("missing base")?,
-            &commit,
-        )
-    });
     if let Err(e) = finish {
+        if h.db.task(task)?.state == State::Publishing {
+            h.db.change(
+                task,
+                &[State::Publishing],
+                State::Failed,
+                "publication did not complete; inspect target HEAD",
+                None,
+            )?;
+        }
         h.db.event(task, "gate.rejected", &format!("{e:#}"))?;
         return Err(e);
     }

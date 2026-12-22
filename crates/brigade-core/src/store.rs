@@ -12,6 +12,7 @@ use std::{fs, path::Path, time::Duration};
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Queued,
+    Preparing,
     Running,
     Submitted,
     Merged,
@@ -23,6 +24,7 @@ impl State {
     fn name(self) -> &'static str {
         match self {
             Self::Queued => "queued",
+            Self::Preparing => "preparing",
             Self::Running => "running",
             Self::Submitted => "submitted",
             Self::Merged => "merged",
@@ -118,10 +120,10 @@ impl Store {
         let tx = self.0.transaction()?;
         ensure!(
             tx.execute(
-                "UPDATE tasks SET state='running',base=? WHERE id=? AND state='queued'",
+                "UPDATE tasks SET state='running',base=? WHERE id=? AND state='preparing'",
                 params![base, id]
             )? == 1,
-            "task not queued"
+            "task is no longer preparing"
         );
         tx.execute(
             "INSERT INTO runs(task,driver,route,pid) VALUES(?,?,?,?)",
@@ -178,6 +180,13 @@ impl Store {
         Ok(())
     }
     pub fn recover(&mut self) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute("INSERT INTO events(task,kind,detail) SELECT id,'failed','host interrupted while preparing a checkout; retained files were not reused' FROM tasks WHERE state='preparing'",[])?;
+        tx.execute(
+            "UPDATE tasks SET state='failed' WHERE state='preparing'",
+            [],
+        )?;
+        tx.commit()?;
         let pending = {
             let mut stmt = self
                 .0

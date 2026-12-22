@@ -118,11 +118,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dunce",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml_ng",
  "tempfile",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

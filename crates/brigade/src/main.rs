@@ -81,11 +81,15 @@ enum Action {
         #[arg(long)]
         reason: String,
     },
-    /// Run the configured test gate and approve this exact SHA for a local fast-forward.
+    /// Inspect a submitted commit and its exact test command. Issue a one-use review ID.
+    Review { task: i64 },
+    /// Approve the exact commit and gate shown by `brigade review`.
     Merge {
         task: i64,
         #[arg(long)]
         commit: String,
+        #[arg(long, help = "ID from `brigade review <task>`")]
+        review: String,
     },
     /// Read the audit trail for one task.
     Events { task: i64 },
@@ -348,7 +352,16 @@ fn execute() -> Result<()> {
             };
         }
         Action::Cancel { task, reason } => Request::Cancel { task, reason },
-        Action::Merge { task, commit } => Request::Merge { task, commit },
+        Action::Review { task } => Request::Review { task },
+        Action::Merge {
+            task,
+            commit,
+            review,
+        } => Request::Merge {
+            task,
+            commit,
+            review,
+        },
         Action::Events { task } => Request::Events { task },
         Action::Reindex => Request::Reindex,
         Action::Knowledge { cmd } => match cmd {

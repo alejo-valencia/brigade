@@ -45,6 +45,12 @@ impl Workspace {
             .join(repo)
             .join(format!("t-{id}"))
     }
+    pub fn run_dir(&self, id: i64) -> PathBuf {
+        self.dir.join("run").join(format!("t-{id}"))
+    }
+    pub fn review_store(&self, id: i64) -> PathBuf {
+        self.run_dir(id).join("review.git")
+    }
     pub fn init(&self, s: &Settings) -> Result<()> {
         s.validate(self)?;
         fs::create_dir(&self.dir)

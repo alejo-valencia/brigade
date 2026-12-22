@@ -1,10 +1,17 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     path::Path,
     process::{Command, Stdio},
 };
 
+mod transfer;
+pub use transfer::{
+    accept_submission, export_submission, prepare_merge_pack, prepare_task, test_commit,
+    verify_snapshot, verify_target,
+};
+
+pub const NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 pub const HOST_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -48,7 +55,23 @@ fn command(dir: &Path) -> Command {
             "-c",
             "commit.gpgSign=false",
         ]);
-    cmd.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", NULL_CONFIG)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .arg("-c")
+        .arg(format!("core.attributesFile={NULL_CONFIG}"))
+        .args([
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+        ])
+        .stdin(Stdio::null());
     cmd
 }
 
@@ -102,24 +125,6 @@ pub fn base(dir: &Path, target: &str) -> Result<String> {
             &format!("refs/heads/{target}^{{commit}}"),
         ],
     )
-}
-
-pub fn worktree(repo: &Path, dest: &Path, task: i64, sha: &str) -> Result<()> {
-    std::fs::create_dir_all(dest.parent().context("worktree parent")?)?;
-    bytes(
-        repo,
-        [
-            OsString::from("worktree"),
-            "add".into(),
-            "-b".into(),
-            format!("brigade/t-{task}").into(),
-            // Canonical Windows paths can start with \\?\, which Git for Windows
-            // misinterprets as a UNC server when creating a linked worktree.
-            dunce::simplified(dest).as_os_str().into(),
-            sha.into(),
-        ],
-    )?;
-    Ok(())
 }
 
 pub fn valid_scope(scope: &str) -> bool {
@@ -218,41 +223,13 @@ pub fn clean(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Test an independent checkout of the submitted object, never the developer's checkout.
-pub fn test_commit(repo: &Path, sha: &str, check: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let dest = temp.path().join("gate");
-    bytes(
-        repo,
-        [
-            OsStr::new("worktree"),
-            "add".as_ref(),
-            "--detach".as_ref(),
-            dunce::simplified(&dest).as_os_str(),
-            sha.as_ref(),
-        ],
-    )?;
-    let checked = check(&dest);
-    let head = git(&dest, &["rev-parse", "HEAD"]);
-    let tracked = git(&dest, &["diff", "--quiet", "HEAD", "--"]);
-    bytes(
-        repo,
-        [
-            OsStr::new("worktree"),
-            "remove".as_ref(),
-            "--force".as_ref(),
-            dunce::simplified(&dest).as_os_str(),
-        ],
-    )?;
-    checked?;
-    ensure!(
-        head? == sha && tracked.is_ok(),
-        "gate modified the commit or tracked files"
-    );
-    Ok(())
-}
-
-pub fn fast_forward(repo: &Path, target: &str, start: &str, sha: &str) -> Result<()> {
+pub fn fast_forward(
+    repo: &Path,
+    target: &str,
+    start: &str,
+    sha: &str,
+    pack: std::fs::File,
+) -> Result<()> {
     ensure!(
         branch(repo)? == target,
         "check out the target branch {target} first"
@@ -262,6 +239,7 @@ pub fn fast_forward(repo: &Path, target: &str, start: &str, sha: &str) -> Result
         "target moved; create a new task against the new base"
     );
     clean(repo)?;
+    transfer::import_pack(repo, pack)?;
     git(repo, &["merge", "--ff-only", "--no-edit", sha])?;
     if git(repo, &["rev-parse", "HEAD"])? != sha {
         bail!("target changed concurrently; inspect the repository before retrying");

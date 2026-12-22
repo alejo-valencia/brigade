@@ -34,6 +34,22 @@ fn ok(root: &Path, args: &[&str]) -> Value {
     );
     serde_json::from_slice(&out.stdout).unwrap()
 }
+fn review(root: &Path, task: i64) -> Value {
+    ok(root, &["review", &task.to_string()])
+}
+fn merge(root: &Path, task: i64, commit: &str, receipt: &Value) -> Output {
+    cli(
+        root,
+        &[
+            "merge",
+            &task.to_string(),
+            "--commit",
+            commit,
+            "--review",
+            receipt["review"].as_str().unwrap(),
+        ],
+    )
+}
 #[track_caller]
 fn until<T>(predicate: impl FnMut() -> Option<T>) -> T {
     until_with(predicate, || "condition not met".into())
@@ -241,24 +257,26 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
     );
     f.state(obsolete, "canceled", true);
     assert!(f.ws.tree("beta", obsolete).exists());
-    assert!(!cli(
-        root,
-        &["merge", &obsolete.to_string(), "--commit", &original]
-    )
-    .status
-    .success());
+    assert!(!cli(root, &["review", &obsolete.to_string()])
+        .status
+        .success());
     assert!(cli(root, &["attach", "alpha-dev", "--line", "finish"])
         .status
         .success());
     let submitted = f.state(approved, "submitted", true);
     let sha = submitted["sha"].as_str().unwrap();
     assert_ne!(sha, original);
-    assert!(!cli(
-        root,
-        &["merge", &approved.to_string(), "--commit", &original]
-    )
-    .status
-    .success());
+    let first = review(root, approved);
+    assert_eq!(first["commit"], sha);
+    assert_eq!(
+        first["gate"],
+        serde_json::json!(["git", "show", "--check", "--oneline", "HEAD"])
+    );
+    assert!(!merge(root, approved, &original, &first).status.success());
+    // Further worker commits do not replace the already submitted snapshot.
+    let worker = f.ws.tree("alpha", approved);
+    fs::write(worker.join("demo.txt"), "unsubmitted edit\n").unwrap();
+    git::config_commit(&worker, &["demo.txt"], "Later worker commit").unwrap();
     ok(
         root,
         &[
@@ -272,11 +290,17 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
             "missing-brigade-ref",
         ],
     );
+    let stale = merge(root, approved, sha, &first);
     assert!(
-        !cli(root, &["merge", &approved.to_string(), "--commit", sha])
-            .status
-            .success()
+        !stale.status.success()
+            && String::from_utf8_lossy(&stale.stderr).contains("stale or mismatched")
     );
+    let second = review(root, approved);
+    let failed = merge(root, approved, sha, &second);
+    assert!(
+        !failed.status.success() && String::from_utf8_lossy(&failed.stderr).contains("test gate")
+    );
+    assert!(!merge(root, approved, sha, &second).status.success());
     assert_eq!(
         git::git(&root.join("alpha"), &["rev-parse", "HEAD"]).unwrap(),
         original
@@ -295,7 +319,16 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
             "HEAD",
         ],
     );
-    let merged = ok(root, &["merge", &approved.to_string(), "--commit", sha]);
+    // Reverting the gate command does not resurrect the original review.
+    assert!(!merge(root, approved, sha, &first).status.success());
+    let fresh = review(root, approved);
+    let result = merge(root, approved, sha, &fresh);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let merged: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(
         git::git(&root.join("alpha"), &["rev-parse", "HEAD"]).unwrap(),
         sha
@@ -309,11 +342,7 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
         f.state(next[0].as_i64().unwrap(), "queued", true)["agent"],
         "beta-pm"
     );
-    assert!(
-        !cli(root, &["merge", &approved.to_string(), "--commit", sha])
-            .status
-            .success()
-    );
+    assert!(!merge(root, approved, sha, &fresh).status.success());
     let audit = ok(root, &["events", &approved.to_string()]);
     assert!(audit
         .as_array()
@@ -421,10 +450,18 @@ fn cancel_during_gate_blocks_merge_and_retains_work() {
         .as_str()
         .unwrap()
         .to_owned();
+    let receipt = review(root, task);
     let mut merge = Command::new(BIN)
         .arg("-w")
         .arg(root)
-        .args(["merge", &task.to_string(), "--commit", &sha])
+        .args([
+            "merge",
+            &task.to_string(),
+            "--commit",
+            &sha,
+            "--review",
+            receipt["review"].as_str().unwrap(),
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()

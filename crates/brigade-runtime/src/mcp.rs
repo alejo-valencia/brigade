@@ -1,6 +1,10 @@
 use crate::ipc::{self, Request, Tool};
-use anyhow::{ensure, Result};
-use brigade_core::config::Workspace;
+use anyhow::{ensure, Context, Result};
+use brigade_core::{
+    config::{Role, Workspace},
+    git,
+    store::Task,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
@@ -20,6 +24,36 @@ fn tools() -> Vec<Value> {
     ];
     defs.into_iter().map(|(name,description,props,required)| json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})).collect()
+}
+
+fn call_tool(ws: &Workspace, call: Tool) -> Result<Value> {
+    if matches!(call, Tool::TaskSubmit {}) {
+        let brief = ipc::call(
+            ws,
+            Request::Tool {
+                call: Tool::TaskBrief {},
+            },
+        )?;
+        if serde_json::from_value::<Role>(brief["role"].clone())? == Role::Developer {
+            let task: Task = serde_json::from_value(brief["task"].clone())?;
+            let upload = uuid::Uuid::new_v4();
+            let file = tempfile::Builder::new()
+                .prefix(&ipc::upload_name(upload))
+                .rand_bytes(0)
+                .tempfile_in(ws.run_dir(task.id))?;
+            let commit = git::export_submission(
+                &ws.tree(
+                    task.repo.as_deref().context("missing task repository")?,
+                    task.id,
+                ),
+                task.base.as_deref().context("missing task base")?,
+                file.as_file(),
+            )?;
+            // Keep the file open until the daemon has ingested the pack.
+            return ipc::call(ws, Request::SubmitPack { commit, upload });
+        }
+    }
+    ipc::call(ws, Request::Tool { call })
 }
 
 fn reply(ws: &Workspace, msg: &Value) -> Option<Value> {
@@ -45,7 +79,7 @@ fn reply(ws: &Workspace, msg: &Value) -> Option<Value> {
                 Ok(t) => t,
                 Err(e) => return Some(error(-32602, &format!("invalid tool call: {e}"))),
             };
-            let (text, failed) = match ipc::call(ws, Request::Tool { call }) {
+            let (text, failed) = match call_tool(ws, call) {
                 Ok(v) => (v.to_string(), false),
                 Err(e) => (format!("{e:#}"), true),
             };

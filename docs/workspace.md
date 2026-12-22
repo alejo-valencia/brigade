@@ -20,8 +20,9 @@ workspace/
     workspace.yaml          repos, agents, contacts, routes, limits and triggers
     knowledge/              reviewed Markdown
     state.db                local SQLite state and search index (not in Git)
-    worktrees/alpha/t-3/    task branch (not in config Git)
-    run/                    local credentials and run files (not in Git)
+    worktrees/alpha/t-3/    independent task checkout, with its own .git/
+    run/t-3/review.git/     host's snapshot for review and merge (not in config Git)
+    run/                    other local run files and credentials (not in config Git)
 ```
 
 Keep the workspace in a private directory on a local filesystem. Init does not
@@ -57,6 +58,32 @@ The merge check examines both names of a rename and every commit in the
 linear task history. A moved target branch, a dirty target checkout, an empty
 change, or a failed gate prevents a merge. Kept worktrees and branches
 remain available for inspection; Brigade never force-cleans agent work.
+
+## Review and merge
+
+1. Set the repository's test gate, then run `brigade review <task>` on a
+   submitted task. The result names the repository, target branch, base SHA,
+   submitted SHA (`commit`), scope, and the exact test argument array (`gate`).
+2. Inspect the **submitted snapshot**, not the worker's current files. Use the
+   `snapshot`, `base`, and `commit` values from the review:
+   `git --git-dir="<snapshot>" diff --no-ext-diff --no-textconv <base> <commit>`.
+3. If the change and command are correct, run
+   `brigade merge <task> --commit <commit> --review <review-id>`. Use the
+   response's `review` field for `<review-id>`. The ID is not a credential:
+   only an authenticated operator can merge. The commit alone is not approval.
+
+The most recent review is valid for one gate attempt in this host session.
+After a failed gate or a host restart, review again. Changing the gate
+invalidates the old review even if you change it back. Moving the target
+branch or changing the target's Git settings or `info/attributes` after task
+start requires a new task; do not delete the old worker's files. Cancellation
+is final. `brigade events <task>` shows issued reviews, invalidations, gate
+attempts and results.
+
+Keep `.brigade/run/t-<id>/review.git` while a task is pending review. A
+submission made by an older host with linked worktrees has no independent
+snapshot and cannot use the new gate. Inspect the retained work, then create
+a new task. Brigade does not auto-import legacy worktrees or old approvals.
 
 ## Routes, teams and drivers
 

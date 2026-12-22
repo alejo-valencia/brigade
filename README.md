@@ -7,7 +7,7 @@
   </picture>
 </p>
 
-<p align="center"><strong>The Rust control plane for parallel, multi-harness coding teams.</strong></p>
+# The Rust control plane for parallel, multi-harness coding teams.
 
 <p align="center">
   <a href="Cargo.toml"><img alt="Developer preview: v0.1.0" src="https://img.shields.io/badge/preview-v0.1.0-C4532E?style=flat-square&amp;labelColor=253044"></a>

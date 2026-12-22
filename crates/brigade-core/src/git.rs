@@ -10,7 +10,8 @@ use std::{
 
 mod transfer;
 pub use transfer::{
-    accept_submission, export_submission, prepare_task, test_commit, verify_snapshot, verify_target,
+    accept_submission, export_submission, prepare_task, test_commit, verify_snapshot,
+    verify_target, GateCheckout, Promotion,
 };
 
 pub const NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -37,7 +38,7 @@ pub const HOST_ENV: &[&str] = &[
     "SHELL",
 ];
 
-fn command(dir: &Path) -> Command {
+fn base_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear();
     for name in HOST_ENV {
@@ -50,12 +51,16 @@ fn command(dir: &Path) -> Command {
         .arg(dunce::simplified(dir))
         .args([
             "--no-pager",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "commit.gpgSign=false",
-        ]);
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
+            "--config-env=core.hooksPath=BRIGADE_EMPTY_HOOKS",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
+    cmd
+}
+
+fn command(dir: &Path) -> Command {
+    let mut cmd = base_command(dir);
+    cmd.args(["-c", "core.fsmonitor=false"])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", NULL_CONFIG)
         .env("GIT_ATTR_NOSYSTEM", "1")
@@ -70,8 +75,7 @@ fn command(dir: &Path) -> Command {
             "maintenance.auto=false",
             "-c",
             "gc.auto=0",
-        ])
-        .stdin(Stdio::null());
+        ]);
     cmd
 }
 
@@ -79,9 +83,7 @@ fn run_git(cmd: &mut Command, out: &File, operation: &str, limit: Option<u64>) -
     let hooks = tempfile::tempdir()?;
     let mut err = tempfile::tempfile()?;
     let mut child = cmd
-        .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
-        .env("GIT_CONFIG_VALUE_0", dunce::simplified(hooks.path()))
+        .env("BRIGADE_EMPTY_HOOKS", dunce::simplified(hooks.path()))
         .stdout(out.try_clone()?)
         .stderr(err.try_clone()?)
         .spawn()
@@ -276,17 +278,7 @@ pub fn clean(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn fast_forward(
-    repo: &Path,
-    target: &str,
-    start: &str,
-    sha: &str,
-    stamp: &str,
-    pack: std::fs::File,
-) -> Result<()> {
-    verify_target(repo, target, stamp)?;
-    transfer::import_pack(repo, pack)?;
-    verify_target(repo, target, stamp)?;
+pub fn check_target_head(repo: &Path, target: &str, start: &str) -> Result<()> {
     ensure!(
         branch(repo)? == target,
         "check out the target branch {target} first"
@@ -295,6 +287,23 @@ pub fn fast_forward(
         base(repo, target)? == start,
         "target moved; create a new task against the new base"
     );
+    Ok(())
+}
+
+pub fn fast_forward(
+    repo: &Path,
+    target: &str,
+    start: &str,
+    sha: &str,
+    stamp: &str,
+    promotion: Promotion,
+) -> Result<()> {
+    check_target_head(repo, target, start)?;
+    verify_target(repo, target, stamp)?;
+    clean(repo)?;
+    promotion.verify_for_publication(repo, start, sha)?;
+    check_target_head(repo, target, start)?;
+    verify_target(repo, target, stamp)?;
     clean(repo)?;
     git(
         repo,
@@ -302,7 +311,7 @@ pub fn fast_forward(
             "merge",
             "--ff-only",
             "--no-edit",
-            "--no-verify-signatures",
+            "--no-overwrite-ignore",
             sha,
         ],
     )?;

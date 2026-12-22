@@ -1,10 +1,12 @@
-use super::{bytes, capture, check_scope, clean, command, git, run_git};
+use super::{base_command, bytes, capture, check_scope, clean, command, git, run_git};
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 const MAX_SUBMISSION: u64 = 256 * 1024 * 1024;
@@ -109,6 +111,51 @@ fn init(dest: &Path, sha: &str, bare: bool) -> Result<()> {
     Ok(())
 }
 
+fn require_supported_merge_policy(repo: &Path, branch: &str) -> Result<()> {
+    // Inspect policy in the operator's *effective* Git context. Only read
+    // these two settings; never forward personal configuration to the worker.
+    let get = |key: &str, default: &str, boolean: bool| -> Result<Vec<u8>> {
+        let mut cmd = base_command(repo);
+        for (name, value) in std::env::vars_os() {
+            let Some(n) = name.to_str() else { continue };
+            let n = n.to_ascii_uppercase();
+            if matches!(
+                n.as_str(),
+                "XDG_CONFIG_HOME"
+                    | "GIT_CONFIG_GLOBAL"
+                    | "GIT_CONFIG_SYSTEM"
+                    | "GIT_CONFIG_NOSYSTEM"
+                    | "GIT_CONFIG_PARAMETERS"
+                    | "GIT_CONFIG_COUNT"
+                    | "PROGRAMDATA"
+                    | "ALLUSERSPROFILE"
+            ) || n.starts_with("GIT_CONFIG_KEY_")
+                || n.starts_with("GIT_CONFIG_VALUE_")
+            {
+                cmd.env(name, value);
+            }
+        }
+        cmd.args(["config", "--includes", "--null", "--default", default]);
+        if boolean {
+            cmd.arg("--type=bool");
+        }
+        capture(
+            cmd.args(["--get", key]),
+            "inspect operator merge policy",
+            64 * 1024,
+        )
+    };
+    ensure!(
+        get("merge.verifySignatures", "false", true)? == b"false\0",
+        "target requires signed-merge verification; publish with a tool that enforces that policy"
+    );
+    ensure!(
+        get(&format!("branch.{branch}.mergeOptions"), "", false)? == b"\0",
+        "target has branch-specific merge options that Brigade cannot enforce"
+    );
+    Ok(())
+}
+
 fn target_stamp(repo: &Path, branch: &str) -> Result<String> {
     // Do not load include targets, even to compute their fingerprint. Do not
     // persist configuration values: a remote URL may contain credentials.
@@ -154,6 +201,7 @@ fn target_stamp(repo: &Path, branch: &str) -> Result<String> {
         hash.update(entry);
         hash.update([0]);
     }
+    require_supported_merge_policy(repo, branch)?;
     let attrs = git(
         repo,
         &[
@@ -377,10 +425,84 @@ fn records(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
     buf.split(|b| *b == 0).filter(|part| !part.is_empty())
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum FileEvidence {
     Link(PathBuf),
     File { digest: [u8; 32], executable: bool },
+}
+
+#[derive(Debug)]
+pub struct Promotion {
+    commit: String,
+    pack: File,
+    files: Vec<(PathBuf, FileEvidence)>,
+}
+impl Promotion {
+    pub(super) fn verify_for_publication(self, repo: &Path, base: &str, sha: &str) -> Result<()> {
+        ensure!(
+            self.commit == sha,
+            "promotion does not match the tested commit"
+        );
+        import_pack(repo, self.pack)?;
+        let changed = bytes(
+            repo,
+            [
+                "diff",
+                "--name-only",
+                "--no-ext-diff",
+                "--no-renames",
+                "-z",
+                base,
+                sha,
+                "--",
+            ],
+        )?;
+        let changed = records(&changed)
+            .map(|p| std::str::from_utf8(p).map(Path::new))
+            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        // Use the target's checkout rules and filesystem, but never its real
+        // index or working files. Git's export prefix must end in a slash.
+        let preview = tempfile::Builder::new()
+            .prefix(".brigade-publish-")
+            .tempdir_in(repo)?;
+        let index = preview.path().join("index");
+        let tree = preview.path().join("tree");
+        fs::create_dir(&tree)?;
+        let name = preview
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("invalid checkout preview path")?;
+        let prefix = format!("--prefix={name}/tree/");
+        let cmd = || {
+            let mut c = command(repo);
+            c.env("GIT_INDEX_FILE", &index);
+            c
+        };
+        capture(
+            cmd().args(["read-tree", sha]),
+            "prepare target checkout preview",
+            1024,
+        )?;
+        capture(
+            cmd().args(["checkout-index", "--all", &prefix]),
+            "materialize target checkout preview",
+            1024,
+        )?;
+        for (path, expected) in &self.files {
+            // A fast-forward does not necessarily rewrite unchanged files.
+            let actual = if changed.contains(path.as_path()) {
+                &tree
+            } else {
+                repo
+            };
+            ensure!(&evidence(actual,path).with_context(||format!("verify target checkout at {path:?}"))?==expected,
+                "target materializes {path:?} differently from the tested checkout; refusing publication");
+        }
+        // Surface cleanup errors before fast-forwarding.
+        preview.close()?;
+        Ok(())
+    }
 }
 fn evidence(root: &Path, path: &Path) -> Result<FileEvidence> {
     for parent in path.ancestors().skip(1) {
@@ -436,28 +558,46 @@ fn tracked_files(repo: &Path, sha: &str, checkout: &Path) -> Result<Vec<(PathBuf
 
 /// Prepare the promotion pack and manifest before handing control to the gate.
 /// After executing test code, no Git process reads the gate's metadata or attributes.
+#[derive(Clone)]
+pub struct GateCheckout {
+    _directory: Arc<tempfile::TempDir>,
+    path: PathBuf,
+}
+impl GateCheckout {
+    pub fn temporary() -> Result<Self> {
+        let directory = Arc::new(tempfile::tempdir()?);
+        Ok(Self {
+            path: directory.path().join("gate"),
+            _directory: directory,
+        })
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 pub fn test_commit(
     store: &Path,
     base: &str,
     sha: &str,
     scope: &str,
-    check: impl FnOnce(&Path) -> Result<()>,
-) -> Result<File> {
-    let tmp = tempfile::tempdir()?;
-    let checkout = tmp.path().join("gate");
-    init(&checkout, sha, false)?;
+    check: impl FnOnce(&GateCheckout) -> Result<()>,
+) -> Result<Promotion> {
+    let lease = GateCheckout::temporary()?;
+    let checkout = lease.path();
+    init(checkout, sha, false)?;
     let promotion = tempfile::tempfile()?;
     let files = {
         let scratch = Scratch::submitted(store, base, sha, scope)?;
         let full = tempfile::tempfile()?;
         export(&scratch.repo, sha, None, &full)?;
-        import_pack(&checkout, full)?;
-        git(&checkout, &["checkout", "--quiet", "--detach", sha])?;
-        check_materializable(&checkout)?;
+        import_pack(checkout, full)?;
+        git(checkout, &["checkout", "--quiet", "--detach", sha])?;
+        check_materializable(checkout)?;
         export(&scratch.repo, sha, Some(base), &promotion)?;
-        tracked_files(&scratch.repo, sha, &checkout)?
+        tracked_files(&scratch.repo, sha, checkout)?
     };
-    check(&checkout)?;
+    check(&lease)?;
     let gitdir = checkout.join(".git");
     let m = fs::symlink_metadata(&gitdir)?;
     ensure!(
@@ -472,12 +612,16 @@ pub fn test_commit(
         head.strip_suffix(b"\n") == Some(sha.as_bytes()),
         "gate moved the tested HEAD"
     );
-    for (path, expected) in files {
+    for (path, expected) in &files {
         ensure!(
-            evidence(&checkout, &path).with_context(|| format!("verify tracked file {path:?}"))?
+            &evidence(checkout, path).with_context(|| format!("verify tracked file {path:?}"))?
                 == expected,
             "gate modified tracked files: {path:?}"
         );
     }
-    Ok(promotion)
+    Ok(Promotion {
+        commit: sha.into(),
+        pack: promotion,
+        files,
+    })
 }

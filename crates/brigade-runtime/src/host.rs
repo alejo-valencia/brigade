@@ -51,7 +51,7 @@ pub(crate) struct Host {
     preparing: BTreeSet<i64>,
     retiring: BTreeMap<i64, Instant>,
     checking: BTreeSet<i64>,
-    gates: BTreeMap<i64, Session>,
+    gates: BTreeMap<i64, gate::GateSession>,
     receiving: BTreeSet<i64>,
     reviews: BTreeMap<i64, Review>,
     publish_locks: BTreeMap<PathBuf, Arc<Mutex<()>>>,
@@ -82,7 +82,7 @@ impl Host {
     fn caller(&self, key: &str, pid: u32) -> Result<Option<i64>> {
         for gate in self.gates.values() {
             ensure!(
-                !gate.contains(pid)?,
+                !gate.process.contains(pid)?,
                 "test gates have no control-plane authority"
             );
         }
@@ -279,7 +279,7 @@ impl Host {
             run.request_stop()?;
         }
         if let Some(gate) = self.gates.get_mut(&id) {
-            gate.stop()?;
+            gate.process.stop()?;
         }
         Ok(json!({"id":id,"state":"canceled","worktree":"retained"}))
     }
@@ -291,7 +291,31 @@ impl Host {
                 eprintln!("task {id} supervision error: {e:#}");
             }
         }
+        // A cleanup error fails the merge, but must not drop the containment
+        // or checkout while any gate process might still be alive.
+        let draining: Vec<_> = self
+            .gates
+            .keys()
+            .filter(|id| !self.checking.contains(id))
+            .copied()
+            .collect();
+        for id in draining {
+            if let Err(e) = self.reap_gate(id) {
+                eprintln!("gate {id} still quarantined: {e:#}");
+            }
+        }
         Ok(())
+    }
+    fn reap_gate(&mut self, id: i64) -> Result<bool> {
+        let gate = self
+            .gates
+            .get_mut(&id)
+            .context("missing gate containment")?;
+        if !gate.process.stop_and_reaped()? {
+            return Ok(false);
+        }
+        self.gates.remove(&id);
+        Ok(true)
     }
     fn poll_run(&mut self, id: i64) -> Result<()> {
         let run = self.sessions.get_mut(&id).expect("live id");
@@ -357,7 +381,7 @@ impl Host {
                 .stop()?;
         }
         for gate in self.gates.values_mut() {
-            gate.stop()?;
+            gate.process.stop()?;
         }
         Ok(())
     }
@@ -366,6 +390,7 @@ impl Host {
     }
     fn idle(&self) -> bool {
         self.sessions.is_empty()
+            && self.gates.is_empty()
             && self.preparing.is_empty()
             && self.checking.is_empty()
             && self.receiving.is_empty()
@@ -500,6 +525,10 @@ impl Host {
         }
     }
     fn candidate(&self, id: i64) -> Result<(MergePlan, Task)> {
+        ensure!(
+            !self.gates.contains_key(&id),
+            "previous gate has not yet terminated"
+        );
         let t = self.db.task(id)?;
         ensure!(
             t.state == State::Submitted,

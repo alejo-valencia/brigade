@@ -81,6 +81,9 @@ branch or changing the target's Git settings or `info/attributes` after task
 start requires a new task; do not delete the old worker's files. A successful
 cancel is final. After the task enters `publishing`, it is too late to cancel;
 Brigade reports that rather than acknowledging a cancel it cannot honor.
+If a different branch is checked out when the gate finishes, switch back to
+the target and review the same submission again. Brigade will not overwrite
+ignored local files or publish bytes that differ from what the gate tested.
 `brigade events <task>` shows issued reviews, invalidations, gate
 attempts and results.
 

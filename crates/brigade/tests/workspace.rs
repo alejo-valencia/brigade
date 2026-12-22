@@ -67,6 +67,9 @@ fn until_with<T>(mut predicate: impl FnMut() -> Option<T>, diagnostic: impl Fn()
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_global_config(None)
+    }
+    fn with_global_config(operator_config: Option<&str>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project folder");
         let created = Command::new(BIN).arg("demo").arg(&root).output().unwrap();
@@ -76,7 +79,13 @@ impl Fixture {
             String::from_utf8_lossy(&created.stderr)
         );
         let ws = Workspace::at(&root).unwrap();
-        let host = Command::new(BIN)
+        let mut host = Command::new(BIN);
+        if let Some(text) = operator_config {
+            let file = temp.path().join("operator.gitconfig");
+            fs::write(&file, text).unwrap();
+            host.env("GIT_CONFIG_GLOBAL", file);
+        }
+        let host = host
             .arg("-w")
             .arg(&root)
             .arg("serve")
@@ -153,6 +162,37 @@ impl Drop for Fixture {
         }
         let _ = self.host.kill();
         let _ = self.host.wait();
+    }
+}
+
+#[test]
+fn inherited_signature_policy_and_target_branch_merge_options_fail_closed() {
+    for (config, reason) in [
+        (
+            "[merge]\n\tverifySignatures = true\n",
+            "signed-merge verification",
+        ),
+        (
+            "[branch \"main\"]\n\tmergeOptions = --verify-signatures\n",
+            "branch-specific merge options",
+        ),
+    ] {
+        let f = Fixture::with_global_config(Some(config));
+        let root = &f.ws.root;
+        let base = git::base(&root.join("alpha"), "main").unwrap();
+        let id = ok(
+            root,
+            &["add", "alpha-dev", "Prepare change", "--scope", "demo.txt"],
+        )["id"]
+            .as_i64()
+            .unwrap();
+        let refusal = cli(root, &["start", &id.to_string()]);
+        let message = String::from_utf8_lossy(&refusal.stderr);
+        assert!(
+            !refusal.status.success() && message.contains(reason),
+            "{message}"
+        );
+        assert_eq!(git::base(&root.join("alpha"), "main").unwrap(), base);
     }
 }
 
@@ -413,11 +453,8 @@ fn repository_scope_checks_both_sides_of_renames_and_protected_paths() {
     .is_err());
 }
 
-#[test]
-fn cancel_during_gate_blocks_merge_and_retains_work() {
-    let f = Fixture::new();
+fn merge_waiting_in_gate(f: &Fixture) -> (i64, String, PathBuf, Child) {
     let root = &f.ws.root;
-    let base = git::git(&root.join("alpha"), &["rev-parse", "HEAD"]).unwrap();
     let task = ok(
         root,
         &["add", "alpha-dev", "Demo edit", "--scope", "demo.txt"],
@@ -474,6 +511,15 @@ fn cancel_during_gate_blocks_merge_and_retains_work() {
         );
         flag.is_file().then_some(())
     });
+    (task, sha, flag, merge)
+}
+
+#[test]
+fn cancel_during_gate_blocks_merge_and_retains_work() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let base = git::base(&root.join("alpha"), "main").unwrap();
+    let (task, _, _, mut merge) = merge_waiting_in_gate(&f);
     ok(
         root,
         &["cancel", &task.to_string(), "--reason", "Contract replaced"],
@@ -493,14 +539,38 @@ fn cancel_during_gate_blocks_merge_and_retains_work() {
 }
 
 #[test]
-#[ignore = "test gate executable launched by cancel_during_gate_blocks_merge_and_retains_work"]
+fn a_branch_switch_during_testing_leaves_the_submission_retryable() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let target = root.join("alpha");
+    let base = git::base(&target, "main").unwrap();
+    let (task, sha, flag, mut child) = merge_waiting_in_gate(&f);
+    git::git(&target, &["switch", "-c", "operator-work"]).unwrap();
+    fs::write(flag.with_extension("finish"), "finish").unwrap();
+    assert!(!until(|| child.try_wait().unwrap()).success());
+    f.state(task, "submitted", true);
+    assert_eq!(git::base(&target, "main").unwrap(), base);
+    assert!(git::git(&target, &["cat-file", "-e", &sha]).is_err());
+    git::git(&target, &["switch", "main"]).unwrap();
+    let result = merge(root, task, &sha, &review(root, task));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(git::base(&target, "main").unwrap(), sha);
+}
+
+#[test]
+#[ignore = "test gate executable launched by the cancellation and branch-switch tests"]
 fn slow_gate_fixture() {
     let marker = std::env::args()
         .skip_while(|s| s != "--skip")
         .nth(1)
         .unwrap();
+    let finish = Path::new(&marker).with_extension("finish");
     fs::write(marker, "running").unwrap();
-    thread::sleep(Duration::from_secs(12));
+    until(|| finish.is_file().then_some(()));
 }
 
 #[test]

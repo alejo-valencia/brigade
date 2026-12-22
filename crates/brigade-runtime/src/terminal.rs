@@ -185,6 +185,10 @@ impl Session {
         }
         Ok(())
     }
+    pub(crate) fn stop_and_reaped(&mut self) -> Result<bool> {
+        self.stop()?;
+        Ok(self.child.try_wait()?.is_some() && self.tree.empty()?)
+    }
     pub fn request_stop(&mut self) -> Result<()> {
         if self.interrupt_at.is_none() {
             self.interrupt_at = Some(Instant::now());
@@ -317,6 +321,17 @@ mod os {
             }
             Ok(())
         }
+        pub(super) fn empty(&self) -> Result<bool> {
+            if unsafe { libc::killpg(self.0, 0) } == 0 {
+                return Ok(false);
+            }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ESRCH) {
+                Ok(true)
+            } else {
+                Err(e.into())
+            }
+        }
     }
 }
 #[cfg(windows)]
@@ -328,8 +343,10 @@ mod os {
         System::{
             JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-                JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
             Threading::{
                 OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
@@ -385,6 +402,19 @@ mod os {
         }
         pub(super) fn stop(&self) -> Result<()> {
             ok(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) })
+        }
+        pub(super) fn empty(&self) -> Result<bool> {
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            ok(unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                )
+            })?;
+            Ok(info.ActiveProcesses == 0)
         }
     }
 }

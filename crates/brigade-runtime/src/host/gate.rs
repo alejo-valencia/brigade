@@ -7,8 +7,13 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+pub(super) struct GateSession {
+    pub(super) process: Session,
+    _checkout: git::GateCheckout,
+}
 
 fn executable(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
@@ -95,12 +100,8 @@ fn resolve(program: &str, workspace: &Path) -> Result<Executable> {
 
 impl MergePlan {
     fn check_target(&self) -> Result<()> {
-        git::verify_target(&self.target, &self.branch, &self.target_stamp)?;
-        ensure!(
-            git::base(&self.target, &self.branch)? == self.base,
-            "target moved; re-plan the task"
-        );
-        Ok(())
+        git::check_target_head(&self.target, &self.branch, &self.base)?;
+        git::verify_target(&self.target, &self.branch, &self.target_stamp)
     }
 }
 
@@ -158,8 +159,9 @@ fn run(
     shared: &Arc<Mutex<Host>>,
     plan: &MergePlan,
     program: &Executable,
-    checkout: &Path,
+    checkout: &git::GateCheckout,
 ) -> Result<()> {
+    let cwd = checkout.path();
     let exe = if let Some(expected) = &program.resolved {
         ensure!(
             program.path.canonicalize()? == *expected,
@@ -167,11 +169,11 @@ fn run(
         );
         program.path.clone()
     } else {
-        let path = checkout.join(&program.path);
+        let path = cwd.join(&program.path);
         let p = path
             .canonicalize()
             .context("locate reviewed in-tree gate executable")?;
-        let root = checkout.canonicalize()?;
+        let root = cwd.canonicalize()?;
         ensure!(
             p.starts_with(&root) && !p.starts_with(root.join(".git")) && executable(&p),
             "gate program is not an executable inside the checked commit"
@@ -189,42 +191,63 @@ fn run(
         cmd.env(key, value);
     }
     cmd.args(&plan.gate[1..]);
-    cmd.cwd(checkout);
+    cmd.cwd(cwd);
     let limit = {
         let mut h = shared.lock().expect("host lock");
         ensure!(
             !h.closing && h.db.task(plan.task)?.state == State::Submitted,
             "submission withdrawn or host stopping"
         );
-        h.gates
-            .insert(plan.task, Session::spawn(cmd, String::new(), None)?);
+        ensure!(
+            !h.gates.contains_key(&plan.task),
+            "previous gate still registered"
+        );
+        h.gates.insert(
+            plan.task,
+            GateSession {
+                process: Session::spawn(cmd, String::new(), None)?,
+                _checkout: checkout.clone(),
+            },
+        );
         Duration::from_secs(u64::from(h.cfg.max_minutes) * 60)
     };
+    wait_for_gate(shared, plan.task, &program.path, limit)
+}
+
+fn wait_for_gate(
+    shared: &Arc<Mutex<Host>>,
+    task: i64,
+    program: &Path,
+    limit: Duration,
+) -> Result<()> {
     let result = (|| {
         loop {
             let mut h = shared.lock().expect("host lock");
-            let gate = h
-                .gates
-                .get_mut(&plan.task)
-                .context("gate no longer running")?;
-            if let Some(status) = gate.exited()? {
+            let gate = h.gates.get_mut(&task).context("gate no longer running")?;
+            if let Some(status) = gate.process.exited()? {
                 ensure!(
                     status.success(),
                     "test gate {:?} failed ({}): {}",
-                    program.path,
+                    program,
                     status.exit_code(),
-                    gate.tail()
+                    gate.process.tail()
                 );
                 break;
             }
-            ensure!(gate.since.elapsed() < limit, "test gate timed out");
+            ensure!(gate.process.since.elapsed() < limit, "test gate timed out");
             drop(h);
             std::thread::sleep(Duration::from_millis(40));
         }
         Ok(())
     })();
-    let session = shared.lock().expect("host lock").gates.remove(&plan.task);
-    drop(session);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !shared.lock().expect("host lock").reap_gate(task)? {
+        ensure!(
+            Instant::now() < deadline,
+            "gate {task} did not terminate; retaining its containment and checkout"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     result
 }
 
@@ -282,4 +305,47 @@ pub(super) fn publish(
         &plan.target_stamp,
         promotion,
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use brigade_core::config::{Driver, Settings, Workspace};
+
+    #[test]
+    fn timeout_reaps_containment_before_releasing_the_checkout() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("project");
+        fs::create_dir(&repo)?;
+        git::git(&repo, &["init", "-b", "main"])?;
+        let ws = Workspace::at(tmp.path())?;
+        ws.init(&Settings::propose(&ws, Driver::Demo)?)?;
+        let mut h = Host::new(ws, "test operator".into())?;
+        let checkout = git::GateCheckout::temporary()?;
+        let path = checkout.path().to_owned();
+        fs::create_dir(&path)?;
+        let mut cmd = portable_pty::CommandBuilder::new("/bin/sleep");
+        cmd.arg("30");
+        cmd.cwd(&path);
+        let process = Session::spawn(cmd, String::new(), None)?;
+        let pid = process.pid;
+        h.gates.insert(
+            1,
+            GateSession {
+                process,
+                _checkout: checkout,
+            },
+        );
+        let shared = Arc::new(Mutex::new(h));
+        let error = wait_for_gate(&shared, 1, Path::new("/bin/sleep"), Duration::ZERO).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error:#}");
+        assert!(shared.lock().expect("host lock").gates.is_empty());
+        assert!(!path.exists());
+        assert_eq!(unsafe { libc::killpg(pid.try_into()?, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        Ok(())
+    }
 }

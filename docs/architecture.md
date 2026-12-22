@@ -44,9 +44,15 @@ Harnesses and project test tools are separate programs.
    promotion pack and records the materialized bytes (SHA-256), file types,
    executable bits on Unix, and symlink targets. After the test it checks
    that manifest and the detached HEAD without running Git in the gate.
-   Final publication is serialized per target repository. The `submitted` to
+   A failed or timed-out gate keeps its process containment and temporary
+   checkout until teardown completes. Final publication is serialized per
+   target repository. The `submitted` to
    `publishing` transition is the cancellation cutoff; no Git import or merge
-   holds the global host lock. No push, force-merge,
+   holds the global host lock. Before merging, Brigade previews how the
+   target would check out changed files with its own attributes and settings,
+   and compares retained files with the tested bytes. A mismatch stops
+   publication. Ignored operator files are never overwritten by the merge.
+   No push, force-merge,
    automatic rebase or conflict resolution is performed.
 5. The SQLite transaction that marks a task merged also records `task.merged`
    and any matching planning tasks. The source-task/rule pair is unique.
@@ -79,8 +85,11 @@ This transfer method copies reachable base history into independent stores.
 It costs disk space and startup I/O; it is not a sparse clone. The worker's
 compressed submission is limited to 256 MiB. Use a full local repository
 without Git submodules or tracked checkout filters (including Git LFS).
-Brigade rejects repository config includes, worktree redirects, custom
-filter/merge drivers, and mandatory signature checks it cannot enforce here.
+Brigade rejects repository config includes, worktree redirects and custom
+filter/merge drivers. It separately reads the operator's effective Git policy
+(including system, global, conditional and branch settings) and refuses a
+target requiring signed-merge verification or nonempty branch merge options.
+It does not switch off signature verification to publish.
 It disables hooks for daemon Git operations and bounds each Git subprocess
 to 120 seconds. Changes to the target's Git settings or local attributes
 invalidate the task's baseline. Reviews bind the executable path and exact

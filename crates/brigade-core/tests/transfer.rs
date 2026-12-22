@@ -1,5 +1,8 @@
 use brigade_core::git;
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 struct Copies {
     _tmp: tempfile::TempDir,
@@ -11,13 +14,16 @@ struct Copies {
 }
 impl Copies {
     fn new() -> Self {
+        Self::with_target(|_| {})
+    }
+    fn with_target(configure: impl FnOnce(&Path)) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("owner repo");
         let worker = tmp.path().join("worker checkout");
         let vault = tmp.path().join("snapshot data");
         fs::create_dir(&target).unwrap();
         git::git(&target, &["init", "-b", "main"]).unwrap();
-        fs::write(target.join("feature.txt"), "initial\n").unwrap();
+        fs::write(target.join("feature.txt"), "initial\r\n").unwrap();
         fs::write(
             target.join(".gitattributes"),
             "feature.txt -diff text eol=crlf\n",
@@ -35,6 +41,7 @@ impl Copies {
         )
         .unwrap();
         git::git(&target, &["config", "brigade.marker", "owner"]).unwrap();
+        configure(&target);
         let base = git::base(&target, "main").unwrap();
         let stamp = git::prepare_task(&target, &worker, &vault, 9, "main", &base).unwrap();
         Self {
@@ -47,11 +54,27 @@ impl Copies {
         }
     }
     fn candidate(&self) -> (String, tempfile::NamedTempFile) {
-        fs::write(self.worker.join("feature.txt"), "candidate\n").unwrap();
-        git::config_commit(&self.worker, &["feature.txt"], "change").unwrap();
+        self.edit("feature.txt", b"candidate\n")
+    }
+    fn edit(&self, path: &str, contents: &[u8]) -> (String, tempfile::NamedTempFile) {
+        fs::write(self.worker.join(path), contents).unwrap();
+        git::config_commit(&self.worker, &[path], "change").unwrap();
         let f = tempfile::NamedTempFile::new().unwrap();
         let sha = git::export_submission(&self.worker, &self.base, f.as_file()).unwrap();
         (sha, f)
+    }
+    fn publish_edit(&self, path: &str, contents: &[u8]) -> anyhow::Result<()> {
+        let (sha, pack) = self.edit(path, contents);
+        git::accept_submission(&self.vault, pack.path(), &self.base, &sha, path).unwrap();
+        let promotion = git::test_commit(&self.vault, &self.base, &sha, path, |_| Ok(())).unwrap();
+        git::fast_forward(
+            &self.target,
+            "main",
+            &self.base,
+            &sha,
+            &self.stamp,
+            promotion,
+        )
     }
 }
 
@@ -79,7 +102,8 @@ fn only_reviewed_objects_cross_the_three_repository_boundaries() {
         .unwrap()
         .unwrap();
     assert!(preview.contains("+candidate"));
-    let promotion = git::test_commit(&c.vault, &c.base, &sha, "feature.txt", |gate| {
+    let promotion = git::test_commit(&c.vault, &c.base, &sha, "feature.txt", |checkout| {
+        let gate = checkout.path();
         assert!(gate.join(".git").is_dir());
         assert_eq!(git::git(gate, &["remote"])?, "");
         assert!(git::git(gate, &["config", "--local", "--get", "brigade.marker"]).is_err());
@@ -99,7 +123,7 @@ fn gate_cannot_leave_modified_tracked_files_and_target_settings_drift_blocks_mer
     let (sha, pack) = c.candidate();
     git::accept_submission(&c.vault, pack.path(), &c.base, &sha, "feature.txt").unwrap();
     let err = git::test_commit(&c.vault, &c.base, &sha, "feature.txt", |gate| {
-        fs::write(gate.join("feature.txt"), "changed by a test\n")?;
+        fs::write(gate.path().join("feature.txt"), "changed by a test\n")?;
         Ok(())
     })
     .unwrap_err();
@@ -115,6 +139,49 @@ fn gate_cannot_leave_modified_tracked_files_and_target_settings_drift_blocks_mer
         .to_string()
         .contains("settings"));
     assert_eq!(git::base(&c.target, "main").unwrap(), c.base);
+}
+
+#[test]
+fn publication_preserves_ignored_operator_files() {
+    let c = Copies::with_target(|repo| {
+        fs::write(repo.join(".git/info/exclude"), "local-notes.txt\n").unwrap();
+        fs::write(repo.join("local-notes.txt"), "operator draft\n").unwrap();
+    });
+    let err = c
+        .publish_edit("local-notes.txt", b"reviewed notes\n")
+        .unwrap_err();
+    assert!(err.to_string().contains("local-notes.txt"), "{err:#}");
+    assert_eq!(
+        fs::read(c.target.join("local-notes.txt")).unwrap(),
+        b"operator draft\n"
+    );
+    assert_eq!(git::base(&c.target, "main").unwrap(), c.base);
+}
+
+#[test]
+fn publication_rejects_different_target_checkout_bytes() {
+    for attributes in [false, true] {
+        let c = Copies::with_target(|repo| {
+            if attributes {
+                fs::write(
+                    repo.join(".git/info/attributes"),
+                    "runner.txt text eol=crlf\n",
+                )
+                .unwrap();
+            } else {
+                git::git(repo, &["config", "core.autocrlf", "true"]).unwrap();
+            }
+        });
+        let err = c
+            .publish_edit("runner.txt", b"first line\nsecond line\n")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("materializes") && err.to_string().contains("runner.txt"),
+            "{err:#}"
+        );
+        assert!(!c.target.join("runner.txt").exists());
+        assert_eq!(git::base(&c.target, "main").unwrap(), c.base);
+    }
 }
 
 #[test]

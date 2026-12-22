@@ -120,8 +120,11 @@ them inside a gate or harness instead of running them directly.
 
 The [Rust workspace workflow](../.github/workflows/ci.yml) checks pull
 requests to `main`, pushes to `main`, and merge-queue candidates. It checks
-formatting once. On Windows, macOS, and Linux it runs Clippy, the tests, and
-the release CLI (`--version`). It needs no provider account or secret.
+formatting once, then runs Clippy, the tests, and the release CLI (`--version`)
+on Windows, Linux, and a native Intel macOS runner. Manual runs and `v*`
+tags also run that same suite on an Apple Silicon macOS runner. The gate
+requires every scheduled platform to pass. No provider account or secret
+is needed.
 
 For merge protection, require a pull request and the **`Brigade CI gate`**
 check from GitHub Actions on the up-to-date commit. This single check reports

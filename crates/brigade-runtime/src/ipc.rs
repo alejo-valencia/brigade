@@ -49,9 +49,19 @@ pub enum Request {
         task: i64,
         reason: String,
     },
+    Review {
+        task: i64,
+        #[serde(default)]
+        diff: bool,
+    },
     Merge {
         task: i64,
         commit: String,
+        review: String,
+    },
+    SubmitPack {
+        commit: String,
+        upload: uuid::Uuid,
     },
     Attach {
         task: i64,
@@ -77,6 +87,9 @@ pub enum Request {
     Tool {
         call: Tool,
     },
+}
+pub(crate) fn upload_name(id: uuid::Uuid) -> String {
+    format!("submission-{id}.pack")
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(

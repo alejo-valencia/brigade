@@ -1,10 +1,20 @@
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
+    fs::File,
+    io::{Read, Seek},
     path::Path,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
+mod transfer;
+pub use transfer::{
+    accept_submission, export_submission, prepare_task, test_commit, verify_snapshot,
+    verify_target, GateCheckout, Promotion,
+};
+
+pub const NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 pub const HOST_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -28,7 +38,7 @@ pub const HOST_ENV: &[&str] = &[
     "SHELL",
 ];
 
-fn command(dir: &Path) -> Command {
+fn base_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.env_clear();
     for name in HOST_ENV {
@@ -41,26 +51,94 @@ fn command(dir: &Path) -> Command {
         .arg(dunce::simplified(dir))
         .args([
             "--no-pager",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgSign=false",
-        ]);
-    cmd.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+            "--config-env=core.hooksPath=BRIGADE_EMPTY_HOOKS",
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null());
     cmd
 }
 
+fn command(dir: &Path) -> Command {
+    let mut cmd = base_command(dir);
+    cmd.args(["-c", "core.fsmonitor=false"])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", NULL_CONFIG)
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .arg("-c")
+        .arg(format!("core.attributesFile={NULL_CONFIG}"))
+        .args([
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+        ]);
+    cmd
+}
+
+fn run_git(cmd: &mut Command, out: &File, operation: &str, limit: Option<u64>) -> Result<()> {
+    let hooks = tempfile::tempdir()?;
+    let mut err = tempfile::tempfile()?;
+    let mut child = cmd
+        .env("BRIGADE_EMPTY_HOOKS", dunce::simplified(hooks.path()))
+        .stdout(out.try_clone()?)
+        .stderr(err.try_clone()?)
+        .spawn()
+        .with_context(|| format!("launch Git: {operation}"))?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if let Some(max) = limit {
+            if out.metadata()?.len() > max {
+                child.kill()?;
+                child.wait()?;
+                bail!("{operation}: output exceeds {max} bytes");
+            }
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            bail!("{operation}: Git timed out after 120 seconds")
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    if let Some(max) = limit {
+        ensure!(
+            out.metadata()?.len() <= max,
+            "{operation}: output exceeds {max} bytes"
+        );
+    }
+    if !status.success() {
+        err.rewind()?;
+        let mut msg = Vec::new();
+        err.take(8192).read_to_end(&mut msg)?;
+        bail!(
+            "{operation} ({status}): {}",
+            String::from_utf8_lossy(&msg).trim()
+        )
+    }
+    Ok(())
+}
+
+fn capture(cmd: &mut Command, operation: &str, limit: u64) -> Result<Vec<u8>> {
+    let mut file = tempfile::tempfile()?;
+    run_git(cmd, &file, operation, Some(limit))?;
+    file.rewind()?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    Ok(data)
+}
 fn bytes(dir: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
-    let out = command(dir).args(args).output().context("launch git")?;
-    ensure!(
-        out.status.success(),
-        "git in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(out.stdout)
+    capture(
+        command(dir).args(args),
+        &format!("git in {}", dir.display()),
+        64 * 1024 * 1024,
+    )
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -102,24 +180,6 @@ pub fn base(dir: &Path, target: &str) -> Result<String> {
             &format!("refs/heads/{target}^{{commit}}"),
         ],
     )
-}
-
-pub fn worktree(repo: &Path, dest: &Path, task: i64, sha: &str) -> Result<()> {
-    std::fs::create_dir_all(dest.parent().context("worktree parent")?)?;
-    bytes(
-        repo,
-        [
-            OsString::from("worktree"),
-            "add".into(),
-            "-b".into(),
-            format!("brigade/t-{task}").into(),
-            // Canonical Windows paths can start with \\?\, which Git for Windows
-            // misinterprets as a UNC server when creating a linked worktree.
-            dunce::simplified(dest).as_os_str().into(),
-            sha.into(),
-        ],
-    )?;
-    Ok(())
 }
 
 pub fn valid_scope(scope: &str) -> bool {
@@ -218,41 +278,7 @@ pub fn clean(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Test an independent checkout of the submitted object, never the developer's checkout.
-pub fn test_commit(repo: &Path, sha: &str, check: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let dest = temp.path().join("gate");
-    bytes(
-        repo,
-        [
-            OsStr::new("worktree"),
-            "add".as_ref(),
-            "--detach".as_ref(),
-            dunce::simplified(&dest).as_os_str(),
-            sha.as_ref(),
-        ],
-    )?;
-    let checked = check(&dest);
-    let head = git(&dest, &["rev-parse", "HEAD"]);
-    let tracked = git(&dest, &["diff", "--quiet", "HEAD", "--"]);
-    bytes(
-        repo,
-        [
-            OsStr::new("worktree"),
-            "remove".as_ref(),
-            "--force".as_ref(),
-            dunce::simplified(&dest).as_os_str(),
-        ],
-    )?;
-    checked?;
-    ensure!(
-        head? == sha && tracked.is_ok(),
-        "gate modified the commit or tracked files"
-    );
-    Ok(())
-}
-
-pub fn fast_forward(repo: &Path, target: &str, start: &str, sha: &str) -> Result<()> {
+pub fn check_target_head(repo: &Path, target: &str, start: &str) -> Result<()> {
     ensure!(
         branch(repo)? == target,
         "check out the target branch {target} first"
@@ -261,8 +287,39 @@ pub fn fast_forward(repo: &Path, target: &str, start: &str, sha: &str) -> Result
         base(repo, target)? == start,
         "target moved; create a new task against the new base"
     );
+    Ok(())
+}
+
+pub fn fast_forward(
+    repo: &Path,
+    target: &str,
+    start: &str,
+    sha: &str,
+    stamp: &str,
+    promotion: Promotion,
+    begin_publication: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    check_target_head(repo, target, start)?;
+    verify_target(repo, target, stamp)?;
     clean(repo)?;
-    git(repo, &["merge", "--ff-only", "--no-edit", sha])?;
+    promotion.check_untracked_collisions(repo)?;
+    promotion.verify_for_publication(repo, start, sha)?;
+    check_target_head(repo, target, start)?;
+    verify_target(repo, target, stamp)?;
+    clean(repo)?;
+    // Everything above is preflight: objects can be imported, but neither the
+    // operator's branch nor its working files have been changed.
+    begin_publication()?;
+    git(
+        repo,
+        &[
+            "merge",
+            "--ff-only",
+            "--no-edit",
+            "--no-overwrite-ignore",
+            sha,
+        ],
+    )?;
     if git(repo, &["rev-parse", "HEAD"])? != sha {
         bail!("target changed concurrently; inspect the repository before retrying");
     }

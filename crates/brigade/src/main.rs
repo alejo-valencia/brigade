@@ -81,11 +81,20 @@ enum Action {
         #[arg(long)]
         reason: String,
     },
-    /// Run the configured test gate and approve this exact SHA for a local fast-forward.
+    /// Inspect a submitted commit and its exact test command. Issue a one-use review ID.
+    Review {
+        task: i64,
+        /// Show the escaped patch from the verified object snapshot.
+        #[arg(long)]
+        diff: bool,
+    },
+    /// Approve the exact commit and gate shown by `brigade review`.
     Merge {
         task: i64,
         #[arg(long)]
         commit: String,
+        #[arg(long, help = "ID from `brigade review <task>`")]
+        review: String,
     },
     /// Read the audit trail for one task.
     Events { task: i64 },
@@ -348,7 +357,28 @@ fn execute() -> Result<()> {
             };
         }
         Action::Cancel { task, reason } => Request::Cancel { task, reason },
-        Action::Merge { task, commit } => Request::Merge { task, commit },
+        Action::Review { task, diff } => {
+            let mut v = ipc::call(&ws, Request::Review { task, diff })?;
+            if diff && !cli.json {
+                let patch = v
+                    .as_object_mut()
+                    .and_then(|o| o.remove("diff"))
+                    .context("missing reviewed diff")?;
+                output(v, false)?;
+                println!("\n{}", patch.as_str().context("invalid reviewed diff")?);
+                return Ok(());
+            }
+            return output(v, cli.json);
+        }
+        Action::Merge {
+            task,
+            commit,
+            review,
+        } => Request::Merge {
+            task,
+            commit,
+            review,
+        },
         Action::Events { task } => Request::Events { task },
         Action::Reindex => Request::Reindex,
         Action::Knowledge { cmd } => match cmd {

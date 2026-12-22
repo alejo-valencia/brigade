@@ -99,8 +99,11 @@ arguments, not the contents of external tools, dependencies or services.
 Use `./path` to approve a program from the tested commit rather than a
 program found on `PATH`.
 
-Unix uses a private Unix-domain socket and POSIX PTYs. Gate teardown covers
-all process groups still in the managed terminal session. Windows
+Unix uses a private Unix-domain socket and POSIX PTYs. It signals the owned
+process group while its directly spawned leader still pins the group ID.
+Other live groups in that terminal session remain quarantined (including
+their checkout and IPC restrictions) until they exit. Brigade does not kill
+processes discovered by a numeric PID scan. Windows
 uses a local named pipe, ConPTY, and a Job Object. A trusted Windows bootstrap
 waits for job assignment before starting the selected executable. Processes
 that leave managed containment and host crashes are outside the cancel

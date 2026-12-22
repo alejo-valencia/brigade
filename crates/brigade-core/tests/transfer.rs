@@ -12,6 +12,54 @@ struct Copies {
     base: String,
     stamp: String,
 }
+
+fn publish_current(c: &Copies) -> anyhow::Result<()> {
+    let upload = tempfile::NamedTempFile::new()?;
+    let sha = git::export_submission(&c.worker, &c.base, upload.as_file())?;
+    git::accept_submission(&c.vault, upload.path(), &c.base, &sha, ".")?;
+    let promotion = git::test_commit(&c.vault, &c.base, &sha, ".", |_| Ok(()))?;
+    git::fast_forward(
+        &c.target,
+        "main",
+        &c.base,
+        &sha,
+        &c.stamp,
+        promotion,
+        || Ok(()),
+    )
+}
+
+#[test]
+fn a_clean_tracked_directory_can_be_replaced_with_a_file() {
+    let c = Copies::with_target(|repo| {
+        fs::create_dir(repo.join("guide")).unwrap();
+        fs::write(repo.join("guide/chapter"), "old\n").unwrap();
+        git::config_commit(repo, &["guide"], "Keep a guide").unwrap();
+    });
+    fs::remove_file(c.worker.join("guide/chapter")).unwrap();
+    fs::remove_dir(c.worker.join("guide")).unwrap();
+    fs::write(c.worker.join("guide"), "one page\n").unwrap();
+    git::config_commit(&c.worker, &["guide"], "Condense the guide").unwrap();
+    // An unrelated ignored file should neither block the transition nor be lost.
+    fs::write(c.target.join(".git/info/exclude"), "local.tmp\n").unwrap();
+    fs::write(c.target.join("local.tmp"), "keep").unwrap();
+    publish_current(&c).unwrap();
+    assert_eq!(fs::read(c.target.join("guide")).unwrap(), b"one page\n");
+    assert_eq!(fs::read(c.target.join("local.tmp")).unwrap(), b"keep");
+}
+
+#[test]
+fn a_case_only_rename_is_not_an_untracked_collision() {
+    let c = Copies::new();
+    git::git(&c.worker, &["mv", "feature.txt", "intermediate-name"]).unwrap();
+    git::git(&c.worker, &["mv", "intermediate-name", "FEATURE.txt"]).unwrap();
+    git::git(&c.worker, &["commit", "-m", "Rename tracked file"]).unwrap();
+    publish_current(&c).unwrap();
+    assert!(git::git(&c.target, &["ls-tree", "--name-only", "HEAD"])
+        .unwrap()
+        .lines()
+        .any(|p| p == "FEATURE.txt"));
+}
 impl Copies {
     fn new() -> Self {
         Self::with_target(|_| {})

@@ -180,6 +180,13 @@ impl Session {
     }
     pub fn stop(&mut self) -> Result<()> {
         if !self.stopped {
+            // Only signal the original group while its directly owned, unreaped
+            // leader still pins the numeric identity. Never signal a scanned PID.
+            #[cfg(unix)]
+            if self.child.try_wait()?.is_none() {
+                self.tree.stop()?;
+            }
+            #[cfg(windows)]
             self.tree.stop()?;
             self.stopped = true;
         }
@@ -188,11 +195,7 @@ impl Session {
     pub(crate) fn stop_and_reaped(&mut self) -> Result<bool> {
         // A shell may move a child to another process group in the same PTY
         // session. Retry the session drain until that entire authority is gone.
-        if !self.stopped {
-            self.stop()?
-        } else {
-            self.tree.drain_remaining()?;
-        }
+        self.stop()?;
         Ok(self.child.try_wait()?.is_some() && self.tree.empty()?)
     }
     pub fn request_stop(&mut self) -> Result<()> {
@@ -416,19 +419,6 @@ mod os {
                     return Err(e).context("stop terminal process group");
                 }
             }
-            self.drain_remaining()
-        }
-        pub(super) fn drain_remaining(&self) -> Result<()> {
-            for pid in process_ids()? {
-                if self.member(pid)? && unsafe { libc::kill(pid, libc::SIGKILL) } < 0 {
-                    let e = std::io::Error::last_os_error();
-                    if e.raw_os_error() != Some(libc::ESRCH)
-                        && !(e.raw_os_error() == Some(libc::EPERM) && !self.member(pid)?)
-                    {
-                        return Err(e).context("stop live member of terminal session");
-                    }
-                }
-            }
             Ok(())
         }
         pub(super) fn empty(&self) -> Result<bool> {
@@ -527,9 +517,6 @@ mod os {
         }
         pub(super) fn stop(&self) -> Result<()> {
             ok(unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) })
-        }
-        pub(super) fn drain_remaining(&self) -> Result<()> {
-            Ok(())
         }
         pub(super) fn empty(&self) -> Result<bool> {
             let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };

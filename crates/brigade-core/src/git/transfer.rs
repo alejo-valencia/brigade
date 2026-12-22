@@ -448,28 +448,56 @@ pub struct Promotion {
 }
 impl Promotion {
     pub(super) fn check_untracked_collisions(&self, repo: &Path) -> Result<()> {
-        let raw = bytes(repo, ["ls-files", "--cached", "-z"])?;
-        let tracked = records(&raw)
-            .map(|p| std::str::from_utf8(p).map(Path::new))
-            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+        // No exclusion patterns: this intentionally includes ignored files.
+        // The directory pass also sees empty directories without misclassifying
+        // a directory containing only tracked files as untracked.
+        let leaves = bytes(repo, ["ls-files", "--others", "-z"])?;
+        let dirs = bytes(repo, ["ls-files", "--others", "--directory", "-z"])?;
+        if leaves.is_empty() && dirs.is_empty() {
+            return Ok(());
+        }
+        let cfg = git(
+            repo,
+            &[
+                "config",
+                "--type=bool",
+                "--default",
+                "false",
+                "--get",
+                "core.ignoreCase",
+            ],
+        )?;
+        let key = |s: &str| -> PathBuf {
+            if cfg == "true" {
+                s.to_ascii_lowercase().into()
+            } else {
+                s.into()
+            }
+        };
+        let paths = |raw: &[u8], directories: bool| -> Result<BTreeSet<PathBuf>> {
+            records(raw)
+                .filter(|p| !directories || p.ends_with(b"/"))
+                .map(|p| {
+                    Ok(key(std::str::from_utf8(p)
+                        .context("cannot verify a non-UTF-8 untracked operator path")?
+                        .trim_end_matches('/')))
+                })
+                .collect()
+        };
+        let occupied = paths(&leaves, false)?;
+        let directories = paths(&dirs, true)?;
+        let parents: BTreeSet<_> = occupied
+            .iter()
+            .flat_map(|p| p.ancestors().skip(1))
+            .collect();
         for (path, _) in &self.files {
-            if tracked.contains(path.as_path()) {
-                continue;
-            }
-            for component in path.ancestors().take_while(|p| !p.as_os_str().is_empty()) {
-                match fs::symlink_metadata(repo.join(component)) {
-                    Ok(meta) => {
-                        ensure!(tracked.contains(component) || (component!=path && meta.is_dir()&&!reparse_point(&meta)),
-                            "untracked operator path {component:?} would be overwritten; move it before retrying");
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                        ) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
+            let candidate = key(path.to_str().context("non-UTF-8 submitted path")?);
+            ensure!(
+                !parents.contains(candidate.as_path())
+                    && !directories.contains(&candidate)
+                    && !candidate.ancestors().any(|p| occupied.contains(p)),
+                "untracked operator path at {path:?} would be overwritten; move it before retrying"
+            );
         }
         Ok(())
     }

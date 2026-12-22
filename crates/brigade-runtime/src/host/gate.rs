@@ -316,7 +316,7 @@ mod tests {
         assert_timeout_drains(false)
     }
     #[test]
-    fn timeout_also_reaps_a_job_control_group_in_the_gate_session() -> Result<()> {
+    fn timeout_keeps_the_gate_until_a_secondary_job_control_group_exits() -> Result<()> {
         assert_timeout_drains(true)
     }
     fn assert_timeout_drains(job_control: bool) -> Result<()> {
@@ -338,7 +338,7 @@ mod tests {
                 "--noprofile",
                 "--norc",
                 "-c",
-                "set -m; /bin/sleep 30 & p=$!; printf '%s\\n' \"$p\" > job.pid; wait \"$p\"",
+                "set -m; (trap '' HUP; exec /bin/sleep 2) & p=$!; printf '%s\\n' \"$p\" > job.pid; wait \"$p\"",
             ]);
             c
         } else {
@@ -349,7 +349,7 @@ mod tests {
         cmd.cwd(&path);
         let process = Session::spawn(cmd, String::new(), None)?;
         let pid = process.pid;
-        let member = if job_control {
+        if job_control {
             let deadline = Instant::now() + Duration::from_secs(5);
             let job = loop {
                 if let Some(id) = fs::read_to_string(path.join("job.pid"))
@@ -367,10 +367,7 @@ mod tests {
             assert_eq!(unsafe { libc::getsid(job) }, pid as i32);
             assert_eq!(unsafe { libc::getpgid(job) }, job);
             assert_ne!(job, pid as i32);
-            Some(job)
-        } else {
-            None
-        };
+        }
         h.gates.insert(
             1,
             GateSession {
@@ -379,6 +376,7 @@ mod tests {
             },
         );
         let shared = Arc::new(Mutex::new(h));
+        let started = Instant::now();
         let error = wait_for_gate(&shared, 1, Path::new("/bin/sleep"), Duration::ZERO).unwrap_err();
         assert!(error.to_string().contains("timed out"), "{error:#}");
         assert!(shared.lock().expect("host lock").gates.is_empty());
@@ -388,11 +386,10 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
-        if let Some(job) = member {
-            assert_eq!(unsafe { libc::kill(job, 0) }, -1);
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::ESRCH)
+        if job_control {
+            assert!(
+                started.elapsed() >= Duration::from_millis(500),
+                "released the checkout while the independent foreground job was still live"
             );
         }
         Ok(())

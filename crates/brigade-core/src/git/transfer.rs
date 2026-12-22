@@ -465,7 +465,6 @@ impl Promotion {
         let preview = tempfile::Builder::new()
             .prefix(".brigade-publish-")
             .tempdir_in(repo)?;
-        let index = preview.path().join("index");
         let tree = preview.path().join("tree");
         fs::create_dir(&tree)?;
         let name = preview
@@ -474,6 +473,7 @@ impl Promotion {
             .and_then(|n| n.to_str())
             .context("invalid checkout preview path")?;
         let prefix = format!("--prefix={name}/tree/");
+        let index = format!("{name}/index");
         let cmd = || {
             let mut c = command(repo);
             c.env("GIT_INDEX_FILE", &index);

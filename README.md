@@ -18,47 +18,29 @@ Open a folder of Git repositories, give the **Master Agent** a goal, and watch y
 
 **Use trusted repositories and harnesses.** This preview runs agents as your OS user. A worktree keeps edits separate; it is not a security sandbox.
 
-**You define the workflow.** Choose the agents, their harnesses, and which tasks to start. Repositories stay independent unless you configure a rule that connects them. To merge a worker’s change, approve its exact commit; Brigade tests that commit in a separate checkout before merging it locally. It never pushes.
+**You define the workflow.** Choose the agents, their harnesses, and which tasks to start. Repositories stay independent unless you configure a rule that connects them.
 
-## Try the offline demo
+## Get started
 
-You need Git, stable Rust, and a native C compiler. You do **not** need an AI account. The demo creates two real repositories and runs scripted workers through the same terminals, MCP bridge, and merge gate as the live drivers.
+**1. Install the CLI.** You need Git, stable Rust, and a native C compiler. Install and sign in to at least one supported agent CLI: GitHub Copilot CLI or Claude Code.
 
 ```sh
 git clone https://github.com/alejo-valencia/brigade.git
 cd brigade
 cargo install --locked --path crates/brigade
-brigade demo ../brigade-playground
-cd ../brigade-playground
-brigade ui
 ```
 
-| In the terminal board | What to try |
-| --- | --- |
-| <kbd>a</kbd> | Give the master a goal in your own words. The scripted demo queues a task for each developer. |
-| <kbd>s</kbd> | Start the selected task. Start the other one too; each gets its own Git worktree. |
-| <kbd>Enter</kbd> | Take the selected worker’s keyboard. Type `finish` to commit `demo.txt` and submit it for review. |
-| <kbd>Ctrl</kbd> + <kbd>]</kbd> | Detach and leave the worker running. Back on the board, <kbd>c</kbd> cancels the selected task and keeps its worktree. |
-
-Press <kbd>q</kbd> to leave the board. Use `brigade status --json` to find a submitted task and its SHA. Inspect the diff under `.brigade/worktrees/<repo>/t-<id>/`, then run `brigade merge <id> --commit <full-sha>`. `brigade events <id>` shows the audit trail. `brigade down` stops the idle host.
-
-## Run on your repositories
-
-Open the **parent folder** of your clones; it need not be a Git repository. Install and sign in to the harnesses you want to use. The wizard lets you select repositories and shared Markdown files before it creates `.brigade/`.
+**2. Open your workspace.** In a terminal, change to the folder that contains the repositories you want to work on. The folder itself does not need to be a Git repository. Run:
 
 ```sh
 brigade init
-brigade up
-brigade config show
 brigade ui
 ```
 
-Configure each repository’s test command with `brigade config gate <repo> -- <command>`. Without a gate, Brigade refuses to merge. `init` uses no model credits; `brigade ask` starts your configured harness and can incur charges.
+The wizard lets you choose repositories, a harness, and shared Markdown files. It writes `.brigade/` only after you approve the plan. The board starts the local host for you.
 
-One local Rust executable hosts the CLI, board, and daemon. Native drivers launch GitHub Copilot CLI and Claude Code; YAML configuration can describe other interactive CLIs. The [architecture notes](docs/architecture.md#verification) distinguish offline checks from live provider conformance.
+**3. Give your team a goal.** Press <kbd>a</kbd> to ask the Master Agent for a plan. Select a queued task and press <kbd>s</kbd> to start it. Press <kbd>Enter</kbd> to step into a live worker, or <kbd>Ctrl</kbd> + <kbd>]</kbd> to detach. Setup uses no model credits; live sessions use your provider account.
 
-| Read next | What you’ll find |
-| --- | --- |
-| [Workspace guide](docs/workspace.md) | Configure teams, model routes, knowledge, and cross-repo triggers. |
-| [Architecture and trust boundary](docs/architecture.md) | See what the daemon enforces, what cancellation stops, and what it cannot isolate. |
-| [Brigade portrait](docs/assets/brigade-portrait.svg) | View the full-size brand artwork. |
+Before merging, configure your test command with `brigade config gate <repo> -- <command>`. Review the worker’s change and pass its full commit SHA to `brigade merge <id> --commit <sha>`. Brigade tests that commit before merging locally. It never pushes.
+
+[Workspace guide](docs/workspace.md) · [Architecture and trust limits](docs/architecture.md) · [Brand portrait](docs/assets/brigade-portrait.svg)

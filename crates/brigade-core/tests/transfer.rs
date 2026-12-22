@@ -50,15 +50,20 @@ fn a_clean_tracked_directory_can_be_replaced_with_a_file() {
 
 #[test]
 fn a_case_only_rename_is_not_an_untracked_collision() {
-    let c = Copies::new();
-    git::git(&c.worker, &["mv", "feature.txt", "intermediate-name"]).unwrap();
-    git::git(&c.worker, &["mv", "intermediate-name", "FEATURE.txt"]).unwrap();
+    let c = Copies::with_target(|repo| {
+        // Keep this a pure rename on case-sensitive and case-insensitive hosts;
+        // feature.txt also has a path-specific CRLF checkout rule.
+        fs::write(repo.join("title.md"), "Heading\n").unwrap();
+        git::config_commit(repo, &["title.md"], "Seed rename fixture").unwrap();
+    });
+    git::git(&c.worker, &["mv", "title.md", "intermediate-name"]).unwrap();
+    git::git(&c.worker, &["mv", "intermediate-name", "TITLE.md"]).unwrap();
     git::git(&c.worker, &["commit", "-m", "Rename tracked file"]).unwrap();
     publish_current(&c).unwrap();
     assert!(git::git(&c.target, &["ls-tree", "--name-only", "HEAD"])
         .unwrap()
         .lines()
-        .any(|p| p == "FEATURE.txt"));
+        .any(|p| p == "TITLE.md"));
 }
 impl Copies {
     fn new() -> Self {

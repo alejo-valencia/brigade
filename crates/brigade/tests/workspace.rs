@@ -34,13 +34,18 @@ fn ok(root: &Path, args: &[&str]) -> Value {
     );
     serde_json::from_slice(&out.stdout).unwrap()
 }
-fn until<T>(mut predicate: impl FnMut() -> Option<T>) -> T {
+#[track_caller]
+fn until<T>(predicate: impl FnMut() -> Option<T>) -> T {
+    until_with(predicate, || "condition not met".into())
+}
+#[track_caller]
+fn until_with<T>(mut predicate: impl FnMut() -> Option<T>, diagnostic: impl Fn() -> String) -> T {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(t) = predicate() {
             return t;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for state");
+        assert!(Instant::now() < deadline, "timed out: {}", diagnostic());
         thread::sleep(Duration::from_millis(60))
     }
 }
@@ -75,22 +80,34 @@ impl Fixture {
         fixture
     }
     fn state(&self, id: i64, state: &str, ended: bool) -> Value {
-        until(|| {
-            let board = call(&self.ws, Request::Status).unwrap();
-            let task = board["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|t| t["id"] == id)
-                .unwrap();
-            assert!(
-                task["state"] != "failed",
-                "task {id} failed: {}",
-                call(&self.ws, Request::Events { task: id }).unwrap()
-            );
-            (task["state"] == state && (!ended || board["live"].get(id.to_string()).is_none()))
-                .then(|| task.clone())
-        })
+        until_with(
+            || {
+                let board = call(&self.ws, Request::Status).unwrap();
+                let task = board["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["id"] == id)
+                    .unwrap();
+                assert!(
+                    task["state"] != "failed",
+                    "task {id} failed: {}",
+                    call(&self.ws, Request::Events { task: id }).unwrap()
+                );
+                (task["state"] == state && (!ended || board["live"].get(id.to_string()).is_none()))
+                    .then(|| task.clone())
+            },
+            || {
+                let board = call(&self.ws, Request::Status).unwrap();
+                let task = board["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["id"] == id);
+                format!("expected task {id} in {state} (ended={ended}); task={task:?}, live={}, events={:?}",
+                board["live"], call(&self.ws, Request::Events { task: id }))
+            },
+        )
     }
 }
 impl Drop for Fixture {

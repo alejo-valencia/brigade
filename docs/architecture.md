@@ -84,7 +84,17 @@ commit approval, protected file history, knowledge review and merge-triggered
 handoffs. Two test functions are fixture executables: the parent tests launch
 them inside a gate or harness instead of running them directly.
 
-Run the suite natively on Windows, macOS and Linux before claiming runtime
-support on all three. A cross-build alone does not prove it. Live Copilot and Claude
-sessions require installed CLIs, a login, tool approvals, and a provider
-conformance pass before claiming parity; CI does not use paid accounts.
+The [Rust workspace workflow](../.github/workflows/ci.yml) checks pull
+requests to `main`, pushes to `main`, and merge-queue candidates. It checks
+formatting once. On Windows, macOS, and Linux it runs Clippy, the tests, and
+the release CLI (`--version`). It needs no provider account or secret.
+
+For merge protection, require a pull request and the **`Brigade CI gate`**
+check from GitHub Actions on the up-to-date commit. This single check reports
+success only if formatting and every native job pass. A skipped, canceled,
+or failed dependency is not a pass. No path filters exclude documentation
+changes.
+
+These checks cover Brigade itself. They do not prove that a live Copilot or
+Claude session works: that requires installed CLIs, a login, tool approvals,
+and a separate provider conformance pass.

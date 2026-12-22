@@ -36,15 +36,18 @@ fn command(dir: &Path) -> Command {
             cmd.env(name, v);
         }
     }
-    cmd.arg("--no-replace-objects").arg("-C").arg(dir).args([
-        "--no-pager",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "commit.gpgSign=false",
-    ]);
+    cmd.arg("--no-replace-objects")
+        .arg("-C")
+        .arg(dunce::simplified(dir))
+        .args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
+        ]);
     cmd.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
     cmd
 }
@@ -110,7 +113,9 @@ pub fn worktree(repo: &Path, dest: &Path, task: i64, sha: &str) -> Result<()> {
             "add".into(),
             "-b".into(),
             format!("brigade/t-{task}").into(),
-            dest.as_os_str().into(),
+            // Canonical Windows paths can start with \\?\, which Git for Windows
+            // misinterprets as a UNC server when creating a linked worktree.
+            dunce::simplified(dest).as_os_str().into(),
             sha.into(),
         ],
     )?;
@@ -223,7 +228,7 @@ pub fn test_commit(repo: &Path, sha: &str, check: impl FnOnce(&Path) -> Result<(
             OsStr::new("worktree"),
             "add".as_ref(),
             "--detach".as_ref(),
-            dest.as_os_str(),
+            dunce::simplified(&dest).as_os_str(),
             sha.as_ref(),
         ],
     )?;
@@ -236,7 +241,7 @@ pub fn test_commit(repo: &Path, sha: &str, check: impl FnOnce(&Path) -> Result<(
             OsStr::new("worktree"),
             "remove".as_ref(),
             "--force".as_ref(),
-            dest.as_os_str(),
+            dunce::simplified(&dest).as_os_str(),
         ],
     )?;
     checked?;

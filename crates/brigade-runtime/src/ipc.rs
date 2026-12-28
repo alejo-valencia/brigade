@@ -1,6 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use brigade_core::config::{Profile, Settings, Workspace};
 use brigade_core::selection::Policy;
+pub use brigade_core::store::Usage;
 use brigade_core::store::{Feedback, QaOutcome};
 use interprocess::local_socket::{prelude::*, Listener, ListenerOptions, Name, Stream};
 use serde::{Deserialize, Serialize};
@@ -101,9 +102,23 @@ pub enum Request {
         lease: String,
     },
     Down,
+    /// An event of a live run, reported by `brigade hook`.
+    Hook {
+        call: HookCall,
+    },
     Tool {
         call: Tool,
     },
+}
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HookCall {
+    pub event: String,
+    pub tool: Option<String>,
+    /// Files that an edit tool would change.
+    pub paths: Vec<String>,
+    pub message: Option<String>,
+    pub usage: Option<Usage>,
 }
 pub(crate) fn upload_name(id: uuid::Uuid) -> String {
     format!("submission-{id}.pack")
@@ -146,7 +161,7 @@ pub enum Tool {
     },
     InboxRead {
         #[serde(default)]
-        after: i64,
+        after: Option<i64>,
     },
     KnowledgeSearch {
         query: String,
@@ -190,6 +205,10 @@ pub(crate) fn read_frame(r: &mut impl BufRead, max: u64) -> Result<Vec<u8>> {
 }
 pub fn workspace_from_env() -> Result<Workspace> {
     if let Some(p) = std::env::var_os("BRIGADE_WORKSPACE") {
+        if std::env::var_os("BRIGADE_RUN_TOKEN").is_some() {
+            // The host named this folder. A sandboxed run cannot read the configuration in it.
+            return Workspace::at(&PathBuf::from(p));
+        }
         Workspace::find(&PathBuf::from(p))
     } else {
         Workspace::find(&std::env::current_dir()?)

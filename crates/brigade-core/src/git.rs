@@ -10,8 +10,8 @@ use std::{
 
 mod transfer;
 pub use transfer::{
-    accept_submission, export_submission, prepare_task, test_commit, verify_snapshot,
-    verify_target, verify_unchanged, GateCheckout, Promotion,
+    accept_submission, check_supported, export_submission, prepare_task, test_commit,
+    verify_snapshot, verify_target, verify_unchanged, GateCheckout, Promotion,
 };
 
 pub const NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -200,7 +200,15 @@ fn protected(part: &str) -> bool {
     )
 }
 
-/// Compare path components, not string prefixes. A rename checks both names.
+/// Compare path components, not string prefixes.
+pub fn in_scope(scope: &str, path: &str) -> bool {
+    valid_scope(path)
+        && (scope == "."
+            || path == scope
+            || path.strip_prefix(scope).is_some_and(|s| s.starts_with('/')))
+}
+
+/// A rename checks both names.
 pub fn check_scope(repo: &Path, start: &str, sha: &str, scope: &str) -> Result<()> {
     ensure!(valid_scope(scope), "invalid scope: {scope}");
     git(repo, &["merge-base", "--is-ancestor", start, sha])
@@ -254,10 +262,7 @@ pub fn check_scope(repo: &Path, start: &str, sha: &str, scope: &str) -> Result<(
         for name in files.split(|b| *b == 0).filter(|n| !n.is_empty()) {
             let name = std::str::from_utf8(name).context("cannot verify a non-UTF-8 path")?;
             ensure!(
-                valid_scope(name)
-                    && (scope == "."
-                        || name == scope
-                        || name.strip_prefix(scope).is_some_and(|s| s.starts_with('/'))),
+                in_scope(scope, name),
                 "outside task scope or protected: {name:?}"
             );
         }

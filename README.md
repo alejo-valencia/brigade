@@ -37,6 +37,7 @@ cargo install --locked --path crates/brigade
 
 ```sh
 brigade init
+brigade doctor
 brigade ui
 ```
 

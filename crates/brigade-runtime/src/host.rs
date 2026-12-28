@@ -1,17 +1,18 @@
 use crate::{
     drivers,
-    ipc::{Envelope, Request, Tool},
+    ipc::{Envelope, Request, Tool, Usage},
     terminal::Session,
 };
 use anyhow::{bail, ensure, Context, Result};
 use brigade_core::{
-    config::{Profile, Role, Settings, Workspace},
+    config::{Driver, Profile, Role, Settings, Workspace},
     git,
     selection::{self, Decision},
     store::{State, Store, Task},
 };
 use serde_json::{json, Value};
 mod gate;
+mod hook;
 mod review;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -44,6 +45,14 @@ struct Review {
     plan: MergePlan,
 }
 
+/// A submitted run that may finish its last turn before it ends.
+struct Retire {
+    until: Instant,
+    turn_ended: bool,
+    /// What to type into an idle session so that it ends by itself.
+    farewell: Option<&'static [u8]>,
+}
+
 pub(crate) struct Host {
     ws: Workspace,
     cfg: Settings,
@@ -53,7 +62,12 @@ pub(crate) struct Host {
     preparing: BTreeSet<i64>,
     /// Runs that have used Brigade at least once. Before that, a failure says nothing about the model.
     ready: BTreeSet<i64>,
-    retiring: BTreeMap<i64, Instant>,
+    retiring: BTreeMap<i64, Retire>,
+    /// Runs that wait for the operator, and why.
+    attention: BTreeMap<i64, String>,
+    /// The newest message that each run was told about.
+    noticed: BTreeMap<i64, i64>,
+    reminders: BTreeMap<i64, u8>,
     checking: BTreeSet<i64>,
     gates: BTreeMap<i64, gate::GateSession>,
     receiving: BTreeSet<i64>,
@@ -67,6 +81,13 @@ impl Host {
         let mut db = Store::open(&ws)?;
         db.recover()?;
         db.reindex(&ws, &cfg)?;
+        // No run survives a host. Remove what an interrupted one left behind.
+        for run in fs::read_dir(ws.dir.join("run")).into_iter().flatten() {
+            let home = run?.path().join("copilot");
+            if home.is_dir() {
+                fs::remove_dir_all(home)?;
+            }
+        }
         Ok(Self {
             ws,
             cfg,
@@ -76,6 +97,9 @@ impl Host {
             preparing: BTreeSet::new(),
             ready: BTreeSet::new(),
             retiring: BTreeMap::new(),
+            attention: BTreeMap::new(),
+            noticed: BTreeMap::new(),
+            reminders: BTreeMap::new(),
             checking: BTreeSet::new(),
             gates: BTreeMap::new(),
             receiving: BTreeSet::new(),
@@ -84,7 +108,8 @@ impl Host {
             closing: false,
         })
     }
-    fn caller(&self, key: &str, pid: u32) -> Result<Option<i64>> {
+    /// The run that a process belongs to, whatever its state. `None` is the operator.
+    fn identify(&self, key: &str, pid: u32) -> Result<Option<i64>> {
         for gate in self.gates.values() {
             ensure!(
                 !gate.process.contains(pid)?,
@@ -93,14 +118,47 @@ impl Host {
         }
         for (&id, run) in &self.sessions {
             if run.contains(pid)? {
-                ensure!(
-                    run.key == key && self.db.task(id)?.state == State::Running,
-                    "run credential is invalid or revoked"
-                );
+                ensure!(run.key == key, "run credential is invalid or revoked");
                 return Ok(Some(id));
             }
         }
         ensure!(self.key == key, "operator credential required");
+        Ok(None)
+    }
+    fn caller(&self, key: &str, pid: u32) -> Result<Option<i64>> {
+        let caller = self.identify(key, pid)?;
+        if let Some(id) = caller {
+            ensure!(
+                self.db.task(id)?.state == State::Running,
+                "run credential is invalid or revoked"
+            );
+        }
+        Ok(caller)
+    }
+    fn retire(&mut self, t: &Task) {
+        let copilot = self.cfg.agents[&t.agent].driver == Driver::Copilot;
+        self.retiring.insert(
+            t.id,
+            Retire {
+                until: Instant::now() + Duration::from_secs(if copilot { 20 } else { 2 }),
+                turn_ended: false,
+                farewell: copilot.then_some(b"/exit"),
+            },
+        );
+    }
+    /// Why no new work may start for this goal, if a credit limit is used up.
+    fn over_limit(&self, id: i64) -> Result<Option<String>> {
+        let limits = &self.cfg.limits;
+        for (name, spent, limit) in [
+            ("this goal", self.db.goal_aic(id)?, limits.goal_aic),
+            ("the last 24 hours", self.db.day_aic()?, limits.day_aic),
+        ] {
+            if let Some(limit) = limit.filter(|l| spent >= *l) {
+                return Ok(Some(format!(
+                    "credit limit for {name} reached: {spent:.1} of {limit} AIC; raise it with `brigade config set /limits/...`"
+                )));
+            }
+        }
         Ok(None)
     }
     fn add(
@@ -217,7 +275,7 @@ impl Host {
                 "planning or review finished; no merge authority",
                 None,
             )?;
-            self.retiring.insert(t.id, Instant::now());
+            self.retire(t);
             return Ok(json!({"state":"done"}));
         }
         bail!("developer submissions must transfer the commit through the Brigade MCP bridge")
@@ -369,6 +427,7 @@ impl Host {
     }
     fn poll_run(&mut self, id: i64) -> Result<()> {
         let run = self.sessions.get_mut(&id).expect("live id");
+        run.observe()?;
         if let Some(status) = run.exited()? {
             let t = self.db.task(id)?;
             if let (Some(repo), Some(start)) = (&t.repo, &t.base) {
@@ -385,17 +444,32 @@ impl Host {
                     _ => {}
                 }
             }
+            let dir = self.ws.run_dir(id);
+            if let Ok(report) = fs::read(dir.join("usage.json")) {
+                let report: Value = serde_json::from_slice(&report).unwrap_or_default();
+                let usage = Usage {
+                    nano_aiu: report["totalNanoAiu"].as_u64().unwrap_or_default(),
+                    ..Usage::default()
+                };
+                self.db.record_usage(id, &usage)?;
+            }
+            if dir.join("copilot").is_dir() {
+                fs::remove_dir_all(dir.join("copilot"))?;
+            }
             self.db
                 .end_run(id, &format!("exit code {}", status.exit_code()))?;
             self.sessions.remove(&id);
             self.ready.remove(&id);
             self.retiring.remove(&id);
-        } else if self
-            .retiring
-            .get(&id)
-            .is_some_and(|at| at.elapsed() > Duration::from_secs(2))
-        {
-            run.request_stop()?;
+            self.attention.remove(&id);
+            self.noticed.remove(&id);
+            self.reminders.remove(&id);
+        } else if let Some(retire) = self.retiring.get(&id) {
+            match retire.farewell {
+                Some(command) if retire.turn_ended => run.leave(command)?,
+                _ if Instant::now() > retire.until => run.request_stop()?,
+                _ => {}
+            }
         } else if run.since.elapsed() > Duration::from_secs(60 * u64::from(self.cfg.max_minutes))
             && self.db.task(id)?.state == State::Running
         {
@@ -532,9 +606,9 @@ impl Host {
                 Ok(json!({"accepted":id}))
             }
             Request::Status => {
-                let live:BTreeMap<_,_>=self.sessions.iter().map(|(id,r)|(*id,json!({"pid":r.pid,"attached":r.attached(),"elapsed_s":r.since.elapsed().as_secs(),"preview":r.tail()}))).collect();
+                let live:BTreeMap<_,_>=self.sessions.iter().map(|(id,r)|(*id,json!({"pid":r.pid,"attached":r.attached(),"elapsed_s":r.since.elapsed().as_secs(),"preview":r.tail(),"needs_you":self.attention.get(id)}))).collect();
                 Ok(
-                    json!({"workspace":self.ws.root,"agents":self.cfg.agents,"tasks":self.db.cards()?,"live":live,"preparing":self.preparing}),
+                    json!({"workspace":self.ws.root,"agents":self.cfg.agents,"tasks":self.db.cards()?,"live":live,"preparing":self.preparing,"day_aic":self.db.day_aic()?}),
                 )
             }
             Request::Add {
@@ -600,7 +674,7 @@ impl Host {
                 self.closing = true;
                 Ok(json!({"host":"stopping"}))
             }
-            Request::Tool { .. } | Request::SubmitPack { .. } => {
+            Request::Tool { .. } | Request::SubmitPack { .. } | Request::Hook { .. } => {
                 bail!("agent tool requires a live run")
             }
             Request::Merge { .. }
@@ -667,6 +741,10 @@ fn overlaps(a: &str, b: &str) -> bool {
 fn start(shared: &Arc<Mutex<Host>>, mut host: MutexGuard<Host>, id: i64) -> Result<Value> {
     let task = host.db.task(id)?;
     ensure!(task.state == State::Queued, "task is not queued");
+    if let Some(why) = host.over_limit(id)? {
+        host.db.event(id, "start.refused", &why)?;
+        bail!("{why}");
+    }
     let decision = host.choose(&task)?;
     if decision.route.is_none() {
         host.db
@@ -733,6 +811,12 @@ fn start(shared: &Arc<Mutex<Host>>, mut host: MutexGuard<Host>, id: i64) -> Resu
 pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Result<Value> {
     let mut h = shared.lock().expect("host lock");
     ensure!(!h.closing, "host is stopping");
+    if let Request::Hook { call } = env.request {
+        let id = h
+            .identify(&env.key, pid)?
+            .context("only a live run reports events")?;
+        return h.hook(id, call);
+    }
     if let Some(id) = h.caller(&env.key, pid)? {
         if let Request::SubmitPack { commit, upload } = &env.request {
             let task = h.db.task(id)?;
@@ -740,7 +824,7 @@ pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Re
                 h.cfg.agents[&task.agent].role == Role::Developer,
                 "only developers submit commits"
             );
-            let base = task.base.context("missing task base")?;
+            let base = task.base.clone().context("missing task base")?;
             let vault = h.ws.review_store(id);
             let path = h.ws.run_dir(id).join(crate::ipc::upload_name(*upload));
             ensure!(h.receiving.insert(id), "submission already in progress");
@@ -768,7 +852,7 @@ pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Re
                 "isolated commit snapshot ready for review",
                 Some(commit),
             )?;
-            h.retiring.insert(id, Instant::now());
+            h.retire(&task);
             return Ok(json!({"state":"submitted","sha":commit}));
         }
         let Request::Tool { call } = env.request else {

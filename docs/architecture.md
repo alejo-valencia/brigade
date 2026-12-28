@@ -23,7 +23,9 @@ Harnesses and project test tools are separate programs.
    A private, temporary MCP configuration passes it to the bridge even when
    the harness filters the inherited environment. Normal run cleanup removes this file.
    The client checks the server PID before sending a credential. The host
-   checks the local peer process and its session or Job Object. Run credentials
+   finds the run of a local peer process by its session and by its parents,
+   because a harness can start shells in their own sessions. An agent that
+   drops its credential is still that agent, not the operator. Run credentials
    authorize only run-scoped MCP tools. Operator actions, including policy
    changes, terminal input, knowledge acceptance and merge, are separate.
 3. Attach acquires a single keyboard lease. Other clients cannot type into
@@ -65,7 +67,7 @@ Harnesses and project test tools are separate programs.
    With no configured rule, a merge creates no follow-up task. Failed and
    canceled submissions do not trigger follow-up work.
 7. Cancellation revokes run access, interrupts the session, then stops its
-   managed process group or Job Object if needed. It does not undo previous
+   processes of the run, including shells in other sessions. It does not undo previous
    filesystem writes. Failed, canceled, and submitted worktrees are retained.
 
 The daemon expects exclusive ownership of its workspace state. Do not change
@@ -83,8 +85,12 @@ not isolate hostile code running as your OS user. Workers and gates no longer
 share the target's Git metadata or inherit its remote/credential-helper
 configuration. Launchers and gates use an environment allowlist, disable Git
 credential prompts, and skip global/system Git configuration by default.
-These are not filesystem permissions: a process running as the human can
-still access the human's home directory, credential store and Brigade files.
+Copilot runs the shell commands of developers and QA in the macOS sandbox, so
+they cannot read the operator's private files, the operator credential or the
+workspace database. Copilot's own file tools run outside that sandbox; Brigade's
+hook applies the same limits to them. Test gates and agents with
+`sandbox: false` are not limited: they can access everything that the human can.
+A sandboxed build can read package registry settings and can reach the internet.
 Use a dedicated account or VM for unfamiliar repositories.
 
 This transfer method copies reachable base history into independent stores.
@@ -106,9 +112,9 @@ program found on `PATH`.
 
 Unix uses a private Unix-domain socket and POSIX PTYs. It signals the owned
 process group while its directly spawned leader still pins the group ID.
-Other live groups in that terminal session remain quarantined (including
-their checkout and IPC restrictions) until they exit. Brigade does not kill
-processes discovered by a numeric PID scan. This version supports macOS only.
+It also remembers every process that descends from the run, with its start time,
+and stops only a process whose number and start time both still match. A
+process that detaches from the run before Brigade sees it can escape. This version supports macOS only.
 The source still contains the Windows and Linux process code of an earlier
 preview; nothing tests it now. Processes
 that leave managed containment and host crashes are outside the cancel
@@ -116,12 +122,18 @@ guarantee. On restart, interrupted runs are recorded, not silently resumed;
 the daemon never signals a PID saved by a previous process. Ports, simulators,
 databases and caches are not isolated in this version.
 
-Not shipped: provider-independent hook enforcement, ACP/headless conformance,
-automatic budget-aware retries, dynamic specialist provisioning, distributed
-scheduling, or a hosted PR/merge service. The current gate is a local scope
-check, a configured executable and explicit human approval, not the full
-v2.1 policy compiler. There is no claim of universal model support, measured
-cost savings, or a particular cancellation latency.
+Every event of a Copilot run goes through `brigade hook`, which Copilot starts
+from the run's own hook file. It blocks edits outside the scope, reads outside
+the checkout, and all tools after a cancel. It tells a busy agent about new
+messages, reports a question to the operator, and sends an agent back to work
+at most two times if it stops without submitting. A hook that fails blocks the
+tool call. A hook that times out does not, so these checks are early warnings
+and the merge check on the exact commit stays the final guard.
+
+Not shipped: other harnesses with these hooks, automatic budget-aware retries,
+dynamic specialist provisioning, distributed scheduling, or a hosted PR/merge
+service. There is no claim of universal model support, measured cost savings, or
+a particular cancellation latency.
 
 ## Verification
 
@@ -152,6 +164,17 @@ success only if formatting and every native job pass. A skipped, canceled,
 or failed dependency is not a pass. No path filters exclude documentation
 changes.
 
-These checks cover Brigade itself. They do not prove that a live Copilot
-session works: that requires an installed CLI, a login, tool approvals, and a
-separate provider conformance pass.
+A second suite drives the **real Copilot CLI** through the real host. A small
+scripted model on the local computer asks for good and bad actions, so the suite
+needs no account, network or credits:
+
+```sh
+cargo test -p brigade --test copilot -- --ignored
+```
+
+It runs a task from start to merge without a question, sends an agent back that
+stops early, lets the operator answer a question, cancels work and checks that
+no process stays alive, and attacks the limits: pushing, using GitHub, acting as
+the operator, using another credential, editing outside the scope, reading
+private files, and changing its own rules. It does not measure how well a real
+model works.

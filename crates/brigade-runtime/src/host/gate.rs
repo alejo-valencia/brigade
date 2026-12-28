@@ -224,6 +224,7 @@ fn wait_for_gate(
         loop {
             let mut h = shared.lock().expect("host lock");
             let gate = h.gates.get_mut(&task).context("gate no longer running")?;
+            gate.process.observe()?;
             if let Some(status) = gate.process.exited()? {
                 let tail = if status.success() {
                     String::new()
@@ -328,7 +329,7 @@ mod tests {
         assert_timeout_drains(false)
     }
     #[test]
-    fn timeout_keeps_the_gate_until_a_secondary_job_control_group_exits() -> Result<()> {
+    fn timeout_stops_jobs_in_other_process_groups_before_it_releases_the_checkout() -> Result<()> {
         assert_timeout_drains(true)
     }
     fn assert_timeout_drains(job_control: bool) -> Result<()> {
@@ -398,12 +399,10 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::ESRCH)
         );
-        if job_control {
-            assert!(
-                started.elapsed() >= Duration::from_millis(500),
-                "released the checkout while the independent foreground job was still live"
-            );
-        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited for a job"
+        );
         Ok(())
     }
 }

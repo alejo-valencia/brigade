@@ -22,9 +22,19 @@ fn connection(mut stream: Stream, shared: Arc<Mutex<Host>>) -> Result<()> {
     {
         // BSD sockets may inherit O_NONBLOCK from the accept loop. Each worker
         // uses blocking framed I/O with finite read/write timeouts.
-        stream.set_nonblocking(false)?;
-        stream.set_recv_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_send_timeout(Some(Duration::from_secs(5)))?;
+        let limit = Some(Duration::from_secs(5));
+        let ready = stream
+            .set_nonblocking(false)
+            .and_then(|()| stream.set_recv_timeout(limit))
+            .and_then(|()| stream.set_send_timeout(limit));
+        if let Err(e) = ready {
+            // macOS reports EINVAL here if the client has already closed the connection.
+            return if e.raw_os_error() == Some(libc::EINVAL) {
+                Ok(())
+            } else {
+                Err(e.into())
+            };
+        }
     }
     let outcome = (|| {
         let pid = ipc::peer(&stream)?;

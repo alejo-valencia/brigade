@@ -354,7 +354,7 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
     let sha = submitted["sha"].as_str().unwrap();
     assert_ne!(sha, original);
     assert_eq!(
-        store.inbox("alpha-qa", handoff - 1).unwrap()[0].get("published_sha"),
+        store.inbox("alpha-qa", Some(handoff - 1)).unwrap()[0].get("published_sha"),
         Some(&Value::Null)
     );
     let first = review(root, approved);
@@ -444,7 +444,7 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
     let merged: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!((outcomes().passes, outcomes().failures), (1, 0));
     assert_eq!(
-        store.inbox("alpha-qa", handoff - 1).unwrap()[0]["published_sha"],
+        store.inbox("alpha-qa", Some(handoff - 1)).unwrap()[0]["published_sha"],
         sha
     );
     assert_eq!(
@@ -1025,6 +1025,115 @@ fn failed_starts_are_not_evidence_against_a_model() {
     ok(root, &["feedback", &runs[0].to_string(), "ignore"]);
     assert_eq!(decision()["candidates"][0]["history"]["failures"], 2);
     assert_eq!(decision()["route"]["model"], "only");
+}
+
+#[test]
+fn a_run_stops_at_its_credit_limit_and_no_new_work_starts_above_the_others() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    f.harness(
+        "metered",
+        &["alpha-dev", "beta-dev"],
+        &[
+            "--ignored",
+            "--exact",
+            "metered_agent_fixture",
+            "--nocapture",
+        ],
+        "m",
+    );
+    ok(
+        root,
+        &[
+            "config",
+            "set",
+            "/limits",
+            "{run_aic: 5, goal_aic: 8, day_aic: 9}",
+        ],
+    );
+    let first = add(root, "alpha-dev", "Spend");
+    ok(root, &["start", &first.to_string()]);
+    f.state(first, "canceled", true);
+    let events = ok(root, &["events", &first.to_string()]).to_string();
+    assert!(
+        events.contains("credit limit reached: 6.0 of 5 AIC"),
+        "{events}"
+    );
+    let board = ok(root, &["status", "--json"]);
+    assert_eq!(
+        (&board["tasks"][0]["aic"], &board["day_aic"]),
+        (&6.0.into(), &6.0.into())
+    );
+    let second = add(root, "beta-dev", "Spend");
+    ok(root, &["start", &second.to_string()]);
+    f.state(second, "canceled", true);
+    let third = add(root, "alpha-dev", "Spend").to_string();
+    let refused = cli(root, &["start", &third]);
+    let text = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && text.contains("last 24 hours"),
+        "{text}"
+    );
+}
+#[test]
+#[ignore = "agent launched by a_run_stops_at_its_credit_limit_and_no_new_work_starts_above_the_others"]
+fn metered_agent_fixture() {
+    let ws = workspace_from_env().unwrap();
+    for aic in [1, 3, 6, 6, 6] {
+        let usage = brigade_runtime::ipc::Usage {
+            nano_aiu: aic * 1_000_000_000,
+            ..Default::default()
+        };
+        let call_ = brigade_runtime::ipc::HookCall {
+            event: "status".into(),
+            usage: Some(usage),
+            ..Default::default()
+        };
+        let line = call(&ws, Request::Hook { call: call_ }).unwrap()["line"].clone();
+        assert!(line.as_str().unwrap().contains("of 5 AIC"));
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_secs(30));
+}
+
+#[test]
+fn doctor_names_each_problem_and_its_solution() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let healthy = cli(root, &["doctor"]);
+    assert!(
+        healthy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&healthy.stdout)
+    );
+    ok(root, &["config", "set", "/repos/alpha/gate", "[]"]);
+    ok(
+        root,
+        &[
+            "config",
+            "set",
+            "/permissions",
+            "{alpha-dev: {sandbox: false}}",
+        ],
+    );
+    git::git(
+        &root.join("beta"),
+        &["config", "core.sparseCheckout", "true"],
+    )
+    .unwrap();
+    let report = cli(root, &["doctor", "--json"]);
+    assert!(!report.status.success());
+    let found: Value = serde_json::from_slice(&report.stdout).unwrap();
+    let has = |level: &str, text: &str| {
+        found
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["level"] == level && f["detail"].as_str().unwrap().contains(text))
+    };
+    assert!(has("problem", "brigade config gate alpha"), "{found}");
+    assert!(has("problem", "sparse-checkout"), "{found}");
+    assert!(has("warning", "alpha-dev"), "{found}");
 }
 
 #[test]

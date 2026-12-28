@@ -1,11 +1,12 @@
 mod demo;
+mod doctor;
 mod ui;
 use anyhow::{bail, ensure, Context, Result};
 use brigade_core::config::{Driver, Profile, Settings, Workspace};
 use brigade_core::selection::Policy;
 use brigade_core::store::Feedback;
 use brigade_runtime::{
-    daemon,
+    daemon, hook,
     ipc::{self, Request},
     mcp,
 };
@@ -50,6 +51,8 @@ enum Action {
     },
     /// Create a new two-repository offline demo; never reuse an existing directory.
     Demo { path: PathBuf },
+    /// Check this computer and workspace before work starts. Uses no credits.
+    Doctor,
     /// Start the workspace host and wait until it is ready.
     Up,
     /// Run the workspace host in the foreground.
@@ -131,6 +134,9 @@ enum Action {
     Reindex,
     #[command(hide = true)]
     Mcp,
+    /// Answer one event of a managed Copilot run.
+    #[command(hide = true)]
+    Hook { event: String },
     #[command(hide = true)]
     DemoAgent { config: PathBuf },
     #[cfg(windows)]
@@ -356,7 +362,9 @@ fn execute() -> Result<()> {
             );
         }
         Action::Demo { path } => return demo::create(&cwd.join(path)),
+        Action::Doctor => return doctor::run(&cwd, cli.json),
         Action::Mcp => return mcp::bridge(&ipc::workspace_from_env()?),
+        Action::Hook { event } => return hook::run(&ipc::workspace_from_env()?, event),
         Action::DemoAgent { config } => return demo::agent(config),
         #[cfg(windows)]
         Action::ManagedChild { permit, args } => {
@@ -490,9 +498,12 @@ fn execute() -> Result<()> {
                 }
             }
         },
-        Action::Init { .. } | Action::Demo { .. } | Action::Mcp | Action::DemoAgent { .. } => {
-            unreachable!()
-        }
+        Action::Init { .. }
+        | Action::Demo { .. }
+        | Action::Doctor
+        | Action::Mcp
+        | Action::Hook { .. }
+        | Action::DemoAgent { .. } => unreachable!(),
         #[cfg(windows)]
         Action::ManagedChild { .. } => unreachable!(),
     };

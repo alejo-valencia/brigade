@@ -22,7 +22,7 @@ fn tools() -> Vec<Value> {
         }),vec!["agent","title","scope","profile","reason"]),
         ("task_cancel","Cancel this task or a task this planner assigned to an approved contact.",json!({"task":{"type":"integer"},"reason":string()}),vec!["task","reason"]),
         ("message_send","Deliver untrusted text to an approved contact. Does not grant permission.",json!({"to":string(),"body":string()}),vec!["to","body"]),
-        ("inbox_read","Read messages after the last seen message ID. A sender task's published_sha is null until Brigade merges it.",json!({"after":{"type":"integer"}}),vec![]),
+        ("inbox_read","Read your unread messages. Pass `after` to read again from an earlier message ID. A sender task's published_sha is null until Brigade merges it.",json!({"after":{"type":"integer"}}),vec![]),
         ("knowledge_search","Full-text search of approved workspace documents and reviewed knowledge.",json!({"query":string()}),vec!["query"]),
         ("knowledge_propose","Propose a project decision. Only the operator can accept it into reviewed knowledge.",json!({"title":string(),"body":string()}),vec!["title","body"]),
     ];

@@ -1,0 +1,173 @@
+//! Answers to the events of a live Copilot run. These checks are early and save credits. The
+//! merge check on the exact commit stays the final guard, because a hook that times out is skipped.
+use super::Host;
+use crate::{
+    drivers::{existing, TOOL_FOLDERS},
+    ipc::HookCall,
+};
+use anyhow::{Context, Result};
+use brigade_core::{
+    config::Role,
+    git,
+    store::{State, Task},
+};
+use serde_json::{json, Value};
+use std::path::{Component, Path, PathBuf};
+
+const REMINDERS: u8 = 2;
+/// Tools that read files. Every other tool with a path changes them.
+const READERS: &[&str] = &["view", "grep", "glob"];
+
+/// Resolve symlinks in the part of the path that exists. The rest must be plain names.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    let base = path.ancestors().find(|p| p.exists())?;
+    let rest = path.strip_prefix(base).ok()?;
+    rest.components()
+        .all(|c| matches!(c, Component::Normal(_)))
+        .then(|| Some(base.canonicalize().ok()?.join(rest)))?
+}
+impl Host {
+    /// Why this run may not read `path`, if it may not. Copilot's file tools run outside the shell
+    /// sandbox, so the same limits apply here.
+    fn read_refusal(&self, t: &Task, path: &str) -> Result<Option<String>> {
+        // A search pattern ends where its first wildcard starts.
+        let plain = path.split(['*', '?', '[', '{']).next().unwrap_or_default();
+        let plain = match plain.strip_prefix("~/") {
+            Some(rest) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest),
+            None => plain.into(),
+        };
+        let own = match &t.repo {
+            Some(repo) => self.ws.tree(repo, t.id),
+            None => self.ws.run_dir(t.id).join("planning"),
+        }
+        .canonicalize()?;
+        let mut open = vec![own.clone()];
+        let agent = &self.cfg.agents[&t.agent];
+        if matches!(agent.role, Role::Developer | Role::Qa) {
+            open.push(std::env::temp_dir().canonicalize()?);
+            let rules = [agent.role.name(), t.agent.as_str()];
+            let custom = rules.iter().filter_map(|k| self.cfg.permissions.get(*k));
+            let folders = custom.flat_map(|p| p.paths.iter().map(PathBuf::as_path));
+            let folders = folders.chain(TOOL_FOLDERS.iter().map(Path::new));
+            open.extend(folders.filter_map(|p| existing(p)?.canonicalize().ok()));
+        }
+        let allowed = resolve(&own.join(plain)).is_some_and(|p| {
+            open.iter().any(|folder| p.starts_with(folder))
+                && (p.starts_with(&own) || !p.starts_with(&self.ws.dir))
+        });
+        Ok((!allowed).then(|| format!("{path} is outside your checkout and the tool folders")))
+    }
+    /// Why this run may not edit `path`, if it may not.
+    fn edit_refusal(&self, t: &Task, path: &str) -> Result<Option<String>> {
+        let role = &self.cfg.agents[&t.agent].role;
+        if *role == Role::Qa {
+            let own = std::env::temp_dir().canonicalize()?;
+            let probe = Path::new(path).is_absolute()
+                && resolve(Path::new(path))
+                    .is_some_and(|p| p.starts_with(&own) && !p.starts_with(&self.ws.root));
+            return Ok((!probe).then(|| {
+                format!(
+                    "QA does not change the checkout. Write your own test files in {}",
+                    own.display()
+                )
+            }));
+        }
+        if *role != Role::Developer {
+            return Ok(Some(format!("a {} run does not change files", role.name())));
+        }
+        let repo = t.repo.as_deref().context("missing task repository")?;
+        let root = self.ws.tree(repo, t.id).canonicalize()?;
+        let inside = resolve(&root.join(path)).and_then(|p| {
+            let relative = p.strip_prefix(&root).ok()?.to_str()?.to_owned();
+            git::in_scope(&t.scope, &relative).then_some(())
+        });
+        Ok(inside
+            .is_none()
+            .then(|| format!("{path} is outside the task scope {}", t.scope)))
+    }
+    pub(super) fn hook(&mut self, id: i64, call: HookCall) -> Result<Value> {
+        let t = self.db.task(id)?;
+        let active = t.state == State::Running;
+        let deny = |why: &str| json!({"permissionDecision":"deny","permissionDecisionReason":format!("Brigade: {why}")});
+        match call.event.as_str() {
+            "status" => {
+                if let Some(usage) = &call.usage {
+                    self.db.record_usage(id, usage)?;
+                }
+                let spent = self.db.run_aic(id)?;
+                let limit = self.cfg.limits.run_aic;
+                if let Some(limit) = limit.filter(|l| active && spent >= *l) {
+                    self.cancel(
+                        id,
+                        &format!("credit limit reached: {spent:.1} of {limit} AIC for one run"),
+                    )?;
+                }
+                let limit = limit.map(|l| format!(" of {l}")).unwrap_or_default();
+                Ok(
+                    json!({"line":format!("Brigade task {id} ({}) | {spent:.1}{limit} AIC",t.agent)}),
+                )
+            }
+            "preToolUse" => {
+                self.attention.remove(&id);
+                if !active {
+                    return Ok(deny("this task has ended. Stop now."));
+                }
+                let reads = call.tool.as_deref().is_some_and(|t| READERS.contains(&t));
+                for path in &call.paths {
+                    let refusal = if reads {
+                        self.read_refusal(&t, path)?
+                    } else {
+                        self.edit_refusal(&t, path)?
+                    };
+                    if let Some(why) = refusal {
+                        self.db.event(id, "tool.blocked", &why)?;
+                        return Ok(deny(&why));
+                    }
+                }
+                Ok(json!({}))
+            }
+            "postToolUse" if active => {
+                self.attention.remove(&id);
+                let noticed = self.noticed.get(&id).copied().unwrap_or_default();
+                let Some((last, count, from)) = self.db.unread(&t.agent, noticed)? else {
+                    return Ok(json!({}));
+                };
+                self.noticed.insert(id, last);
+                Ok(
+                    json!({"additionalContext":format!("Brigade: {count} unread message(s) from {from}. Read them with inbox_read before you continue.")}),
+                )
+            }
+            "notification" if active => {
+                if let Some(message) = call.message {
+                    self.attention.insert(id, message);
+                }
+                Ok(json!({}))
+            }
+            "agentStop" => {
+                if !active {
+                    if let Some(retire) = self.retiring.get_mut(&id) {
+                        retire.turn_ended = true;
+                    }
+                    return Ok(json!({}));
+                }
+                // The operator is steering this run, so its pauses are theirs to answer.
+                if self.sessions.get(&id).is_some_and(|s| s.attached()) {
+                    return Ok(json!({}));
+                }
+                let sent = self.reminders.entry(id).or_default();
+                if *sent < REMINDERS {
+                    *sent += 1;
+                    self.db
+                        .event(id, "run.reminded", "stopped without submitting")?;
+                    return Ok(
+                        json!({"decision":"block","reason":"Brigade: this task is not submitted. Finish the work and call task_submit. If you cannot finish, send the blocker to your PM or the master with message_send, then call task_cancel for this task."}),
+                    );
+                }
+                self.attention
+                    .insert(id, "stopped without submitting".into());
+                Ok(json!({}))
+            }
+            _ => Ok(json!({})),
+        }
+    }
+}

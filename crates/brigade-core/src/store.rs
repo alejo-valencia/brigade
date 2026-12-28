@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use std::{fs, path::Path, time::Duration};
 
 mod review;
+mod usage;
 pub use review::Feedback;
+pub use usage::Usage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -85,6 +87,8 @@ pub struct Card {
     pub model: Option<String>,
     /// The verdict that this QA task recorded.
     pub verdict: Option<QaOutcome>,
+    /// AI credits that this run used.
+    pub aic: Option<f64>,
 }
 
 const TASK: &str =
@@ -123,6 +127,10 @@ impl Store {
         CREATE TABLE IF NOT EXISTS route_feedback(task INTEGER PRIMARY KEY REFERENCES runs(task),
           passed INTEGER NOT NULL CHECK(passed IN (0,1)));
         CREATE TABLE IF NOT EXISTS run_exclusions(task INTEGER PRIMARY KEY REFERENCES runs(task));
+        CREATE TABLE IF NOT EXISTS run_usage(task INTEGER PRIMARY KEY REFERENCES tasks(id),
+          nano_aiu INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL, cached INTEGER NOT NULL,
+          context_tokens INTEGER NOT NULL, context_size INTEGER NOT NULL, version TEXT);
+        CREATE TABLE IF NOT EXISTS inbox_marks(agent TEXT PRIMARY KEY, seen INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS qa_verdicts(qa INTEGER PRIMARY KEY REFERENCES tasks(id),
           source INTEGER NOT NULL REFERENCES tasks(id), repo TEXT NOT NULL, sha TEXT NOT NULL,
           outcome TEXT NOT NULL CHECK(outcome IN ('pass','fail','blocked')), evidence TEXT NOT NULL);
@@ -183,8 +191,9 @@ impl Store {
     /// Tasks with the facts an operator needs to judge them, newest first.
     pub fn cards(&self) -> Result<Vec<Card>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {TASK},json_extract(r.route,'$.model'),v.outcome FROM tasks t
-             LEFT JOIN runs r ON r.task=t.id LEFT JOIN qa_verdicts v ON v.qa=t.id ORDER BY t.id DESC"
+            "SELECT {TASK},json_extract(r.route,'$.model'),v.outcome,u.nano_aiu/1e9 FROM tasks t
+             LEFT JOIN runs r ON r.task=t.id LEFT JOIN qa_verdicts v ON v.qa=t.id
+             LEFT JOIN run_usage u ON u.task=t.id ORDER BY t.id DESC"
         ))?;
         let rows = stmt.query_map([], |row| {
             Ok(Card {
@@ -194,6 +203,7 @@ impl Store {
                     .get::<_, Option<String>>(12)?
                     .as_deref()
                     .and_then(QaOutcome::parse),
+                aic: row.get(13)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -385,7 +395,14 @@ impl Store {
         tx.commit()?;
         Ok(id)
     }
-    pub fn inbox(&self, agent: &str, after: i64) -> Result<Vec<Value>> {
+    /// Without `after`, returns unread messages and marks them as read.
+    pub fn inbox(&self, agent: &str, after: Option<i64>) -> Result<Vec<Value>> {
+        let seen: i64 = self.0.query_row(
+            "SELECT coalesce((SELECT seen FROM inbox_marks WHERE agent=?),0)",
+            [agent],
+            |r| r.get(0),
+        )?;
+        let after = after.unwrap_or(seen);
         let mut stmt = self.0.prepare(
             "SELECT m.id,m.source,m.body,CASE WHEN t.state='merged' THEN t.sha END
              FROM messages m JOIN tasks t ON t.id=m.source
@@ -397,7 +414,15 @@ impl Store {
                 "body":r.get::<_,String>(2)?, "published_sha":r.get::<_,Option<String>>(3)?}),
             )
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let messages: Vec<Value> = rows.collect::<rusqlite::Result<_>>()?;
+        if let Some(last) = messages.last().and_then(|m| m["id"].as_i64()) {
+            self.0.execute(
+                "INSERT INTO inbox_marks(agent,seen) VALUES(?,?)
+                 ON CONFLICT(agent) DO UPDATE SET seen=max(seen,excluded.seen)",
+                params![agent, last],
+            )?;
+        }
+        Ok(messages)
     }
     pub fn merged(&mut self, t: &Task, sha: &str, s: &Settings) -> Result<Vec<i64>> {
         let tx = self.0.transaction()?;

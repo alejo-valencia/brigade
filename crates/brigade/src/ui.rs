@@ -116,7 +116,7 @@ fn lease(ws: &Workspace, id: i64, cols: u16, rows: u16) -> Result<String> {
         .into())
 }
 pub fn one_line(ws: &Workspace, id: i64, text: &str) -> Result<()> {
-    let lease = lease(ws, id, 90, 24)?;
+    let lease = lease(ws, id, 140, 50)?;
     let mut bytes = text.as_bytes().to_vec();
     bytes.push(b'\r');
     let res = call(

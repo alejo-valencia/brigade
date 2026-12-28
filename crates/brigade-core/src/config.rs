@@ -158,6 +158,21 @@ pub enum Role {
     Developer,
     Qa,
 }
+impl Role {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Master => "master",
+            Self::Pm => "pm",
+            Self::Developer => "developer",
+            Self::Qa => "qa",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::Master, Self::Pm, Self::Developer, Self::Qa]
+            .into_iter()
+            .find(|r| r.name() == s)
+    }
+}
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
@@ -195,6 +210,29 @@ pub struct Harness {
     pub program: String,
     pub args: Vec<String>,
 }
+/// Tool rules for Copilot, such as `shell(npm test:*)`. Keys in the settings are roles or agent IDs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Permissions {
+    /// Replaces the built-in list of tools that run without a question.
+    pub allow: Option<Vec<String>>,
+    /// Adds to the built-in list of blocked tools.
+    #[serde(default)]
+    pub deny: Vec<String>,
+    /// More folders that this agent may use, such as an SDK. `~/` is allowed.
+    #[serde(default)]
+    pub paths: Vec<PathBuf>,
+    /// Run shell commands in the macOS sandbox. This is the default for developers and QA.
+    pub sandbox: Option<bool>,
+}
+/// AI credit limits. Brigade stops a run at its limit and starts no work above the others.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub run_aic: Option<f64>,
+    pub goal_aic: Option<f64>,
+    pub day_aic: Option<f64>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeTrigger {
@@ -215,6 +253,10 @@ pub struct Settings {
     pub harnesses: BTreeMap<String, Harness>,
     #[serde(default)]
     pub on_merge: BTreeMap<String, MergeTrigger>,
+    #[serde(default)]
+    pub permissions: BTreeMap<String, Permissions>,
+    #[serde(default)]
+    pub limits: Limits,
     pub max_runs: usize,
     pub max_minutes: u32,
     pub doc_paths: Vec<PathBuf>,
@@ -359,6 +401,12 @@ impl Settings {
             model_selection: BTreeMap::new(),
             harnesses: BTreeMap::new(),
             on_merge: BTreeMap::new(),
+            permissions: BTreeMap::new(),
+            limits: Limits {
+                run_aic: Some(100.0),
+                goal_aic: Some(500.0),
+                day_aic: Some(2000.0),
+            },
             max_runs: 4,
             max_minutes: 30,
             doc_paths,
@@ -411,6 +459,38 @@ impl Settings {
                 && (1..=1440).contains(&self.max_minutes),
             "invalid version or run limits"
         );
+        let limits = [
+            self.limits.run_aic,
+            self.limits.goal_aic,
+            self.limits.day_aic,
+        ];
+        ensure!(
+            limits
+                .into_iter()
+                .flatten()
+                .all(|n| n.is_finite() && n > 0.0),
+            "credit limits must be more than 0"
+        );
+        for (who, p) in &self.permissions {
+            ensure!(
+                Role::parse(who).is_some() || self.agents.contains_key(who),
+                "permissions name {who:?}, which is not a role or an agent"
+            );
+            ensure!(
+                p.allow
+                    .iter()
+                    .flatten()
+                    .chain(&p.deny)
+                    .all(|r| !r.is_empty() && !r.starts_with('-') && !r.contains(['\n', '\0'])),
+                "invalid tool rule for {who}"
+            );
+            ensure!(
+                p.paths
+                    .iter()
+                    .all(|p| p.is_absolute() || p.starts_with("~")),
+                "folders for {who} must be absolute or start with ~/"
+            );
+        }
         ensure!(!self.repos.is_empty(), "no repositories configured");
         for (id, repo) in &self.repos {
             ensure!(label(id), "invalid repository id {id:?}");

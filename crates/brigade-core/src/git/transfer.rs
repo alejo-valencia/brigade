@@ -231,6 +231,11 @@ fn target_stamp(repo: &Path, branch: &str) -> Result<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
+/// Check that Brigade can work with the Git settings and files of a repository.
+pub fn check_supported(repo: &Path, branch: &str) -> Result<()> {
+    target_stamp(repo, branch)?;
+    check_materializable(repo)
+}
 pub fn verify_target(repo: &Path, branch: &str, expected: &str) -> Result<()> {
     ensure!(target_stamp(repo,branch)?==expected,"target Git settings, path, branch or local attributes changed since this task started; inspect and re-plan");
     Ok(())

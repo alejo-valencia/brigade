@@ -49,6 +49,21 @@ jobs:
       - name: Build and start the release CLI
         run: cargo run --locked --release -p brigade -- --version
 
+  copilot:
+    # The real Copilot CLI with a scripted local model: no account, no network, no credits. New CLI
+    # versions can change behavior, so this job informs and does not block.
+    name: Copilot CLI (offline)
+    runs-on: macos-26-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Copilot CLI
+        run: brew install --cask copilot-cli && copilot --version
+      - name: Run agents, attacks and cancellations
+        run: cargo test --locked -p brigade --test copilot -- --ignored --test-threads=2
+
   gate:
     name: Brigade CI gate
     needs: [format, native]

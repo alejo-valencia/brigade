@@ -50,6 +50,11 @@ pub struct Session {
     holder: Option<(String, Instant)>,
     stopped: bool,
     interrupt_at: Option<Instant>,
+    /// How long the program may take to end by itself.
+    grace: Duration,
+    /// Confirm a typed exit command a moment later, so that it is not read as pasted text.
+    confirm_at: Option<Instant>,
+    observed: Instant,
     #[cfg(windows)]
     _startup: tempfile::TempDir,
 }
@@ -85,7 +90,7 @@ impl Session {
             );
             (wrapper, startup)
         };
-        let dim = size(24, 90);
+        let dim = size(50, 140);
         let pty = native_pty_system().openpty(dim)?;
         let mut reader = pty.master.try_clone_reader()?;
         let writer = pty.master.take_writer()?;
@@ -170,6 +175,9 @@ impl Session {
             holder: None,
             stopped: false,
             interrupt_at: None,
+            grace: Duration::from_secs(2),
+            confirm_at: None,
+            observed: Instant::now(),
             #[cfg(windows)]
             _startup: startup,
         })
@@ -180,11 +188,10 @@ impl Session {
     }
     pub fn stop(&mut self) -> Result<()> {
         if !self.stopped {
-            // Only signal the original group while its directly owned, unreaped
-            // leader still pins the numeric identity. Never signal a scanned PID.
             #[cfg(unix)]
-            if self.child.try_wait()?.is_none() {
-                self.tree.stop()?;
+            {
+                let leader = self.child.try_wait()?.is_none();
+                self.tree.stop(leader)?;
             }
             #[cfg(windows)]
             self.tree.stop()?;
@@ -193,10 +200,27 @@ impl Session {
         Ok(())
     }
     pub(crate) fn stop_and_reaped(&mut self) -> Result<bool> {
-        // A shell may move a child to another process group in the same PTY
-        // session. Retry the session drain until that entire authority is gone.
         self.stop()?;
-        Ok(self.child.try_wait()?.is_some() && self.tree.empty()?)
+        let reaped = self.child.try_wait()?.is_some();
+        if self.tree.empty()? {
+            return Ok(reaped);
+        }
+        // A process can start another one while it is being stopped. Try again.
+        self.stopped = false;
+        Ok(false)
+    }
+    /// Ask an idle interactive program to end by itself, so that it can save its final usage.
+    pub fn leave(&mut self, command: &[u8]) -> Result<()> {
+        if self.interrupt_at.is_none() {
+            let now = Instant::now();
+            self.interrupt_at = Some(now);
+            self.grace = Duration::from_secs(8);
+            self.confirm_at = Some(now + Duration::from_millis(400));
+            self.holder = None;
+            self.writer.write_all(command)?;
+            self.writer.flush()?;
+        }
+        Ok(())
     }
     pub fn request_stop(&mut self) -> Result<()> {
         if self.interrupt_at.is_none() {
@@ -213,11 +237,28 @@ impl Session {
         }
         Ok(())
     }
+    /// Learn about new processes of this run, so that they stay known if their parent ends.
+    pub fn observe(&mut self) -> Result<()> {
+        #[cfg(unix)]
+        if self.observed.elapsed() >= Duration::from_secs(1) {
+            self.observed = Instant::now();
+            self.tree.refresh()?;
+        }
+        Ok(())
+    }
     pub fn exited(&mut self) -> Result<Option<portable_pty::ExitStatus>> {
-        if self
-            .interrupt_at
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(2))
-        {
+        if self.confirm_at.is_some_and(|t| Instant::now() >= t) {
+            self.confirm_at = None;
+            if self
+                .writer
+                .write_all(b"\r")
+                .and_then(|_| self.writer.flush())
+                .is_err()
+            {
+                self.stop()?;
+            }
+        }
+        if self.interrupt_at.is_some_and(|t| t.elapsed() >= self.grace) {
             self.stop()?;
         }
         if let Some(s) = self.child.try_wait()? {
@@ -304,6 +345,7 @@ impl Drop for Session {
 #[cfg(unix)]
 mod os {
     use anyhow::{ensure, Context, Result};
+    use std::{collections::BTreeMap, sync::Mutex};
 
     #[cfg(target_os = "linux")]
     fn process_ids() -> Result<Vec<libc::pid_t>> {
@@ -354,98 +396,167 @@ mod os {
             ids.resize(ids.len() * 2, 0);
         }
     }
-    pub(super) struct Tree(libc::pid_t);
-
+    /// Identity of a process. A number alone can be reused, so the start time is part of it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Process {
+        parent: libc::pid_t,
+        start: (u64, u64),
+    }
+    /// The live process with this number. `None` if it has exited, including unreaped ones.
     #[cfg(target_os = "macos")]
-    fn exited_process(pid: libc::pid_t) -> Result<bool> {
-        let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    fn process(pid: libc::pid_t) -> Result<Option<Process>> {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = i32::try_from(std::mem::size_of_val(&info))?;
         let n = unsafe {
             libc::proc_pidinfo(
                 pid,
-                libc::PROC_PIDT_SHORTBSDINFO,
+                libc::PROC_PIDTBSDINFO,
                 0,
-                (&mut info as *mut libc::proc_bsdshortinfo).cast(),
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
                 size,
             )
         };
         if n == size {
-            return Ok(info.pbsi_status == libc::SZOMB);
+            return Ok((info.pbi_status != libc::SZOMB).then_some(Process {
+                parent: libc::pid_t::try_from(info.pbi_ppid)?,
+                start: (info.pbi_start_tvsec, info.pbi_start_tvusec),
+            }));
         }
         let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::ESRCH) {
-            Ok(true)
+        // Another user's process, such as `sudo`, cannot be a member that we control.
+        if matches!(e.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
+            Ok(None)
         } else {
-            Err(e).context("read process lifecycle during session teardown")
+            Err(e).context("read a process of a managed run")
         }
     }
     #[cfg(target_os = "linux")]
-    fn exited_process(pid: libc::pid_t) -> Result<bool> {
-        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+    fn process(pid: libc::pid_t) -> Result<Option<Process>> {
+        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => stat,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let end = stat
-            .iter()
-            .rposition(|b| *b == b')')
-            .context("malformed process lifecycle record")?;
-        Ok(matches!(stat.get(end + 2), Some(b'Z' | b'X')))
+        let end = stat.rfind(')').context("malformed process record")?;
+        let fields: Vec<_> = stat[end + 1..].split_whitespace().collect();
+        if matches!(fields.first(), Some(&("Z" | "X"))) {
+            return Ok(None);
+        }
+        Ok(Some(Process {
+            parent: fields.get(1).context("missing parent process")?.parse()?,
+            start: (fields.get(19).context("missing start time")?.parse()?, 0),
+        }))
+    }
+
+    /// Every process of one run. A harness can start shells in their own terminal sessions, so the
+    /// session of the first process is not enough to recognize or to stop them.
+    pub(super) struct Tree {
+        leader: libc::pid_t,
+        first: Process,
+        members: Mutex<BTreeMap<libc::pid_t, Process>>,
     }
     impl Tree {
         pub(super) fn bind(pid: u32) -> Result<Self> {
-            let pid = libc::pid_t::try_from(pid)?;
+            let leader = libc::pid_t::try_from(pid)?;
             ensure!(
-                pid > 1
-                    && unsafe { libc::getpgid(pid) } == pid
-                    && unsafe { libc::getsid(pid) } == pid,
+                leader > 1
+                    && unsafe { libc::getpgid(leader) } == leader
+                    && unsafe { libc::getsid(leader) } == leader,
                 "child has no dedicated terminal session and process group"
             );
-            Ok(Self(pid))
+            Ok(Self {
+                leader,
+                first: process(leader)?.context("child ended before supervision started")?,
+                members: Mutex::default(),
+            })
+        }
+        /// Follow the parents of a process until one of them belongs to this run.
+        fn owns(
+            &self,
+            members: &BTreeMap<libc::pid_t, Process>,
+            mut pid: libc::pid_t,
+        ) -> Result<bool> {
+            for _ in 0..64 {
+                if pid <= 1 {
+                    return Ok(false);
+                }
+                let Some(found) = process(pid)? else {
+                    return Ok(false);
+                };
+                if pid == self.leader {
+                    return Ok(found == self.first);
+                }
+                if members.get(&pid) == Some(&found) {
+                    return Ok(true);
+                }
+                // A background job keeps its terminal session after its parent has ended.
+                let sid = unsafe { libc::getsid(pid) };
+                if sid == self.leader || (sid != pid && members.contains_key(&sid)) {
+                    return Ok(true);
+                }
+                pid = found.parent;
+            }
+            Ok(false)
+        }
+        /// Remember new processes and forget ended ones. A process whose parent ends later is
+        /// still known. Returns the number of live processes, without the first one.
+        pub(super) fn refresh(&self) -> Result<usize> {
+            let mut members = self.members.lock().expect("process tree lock");
+            let mut live = BTreeMap::new();
+            for pid in process_ids()? {
+                if pid != self.leader && self.owns(&members, pid)? {
+                    if let Some(found) = process(pid)? {
+                        live.insert(pid, found);
+                    }
+                }
+            }
+            // Keep ended session leaders while one of their jobs is alive.
+            for (pid, old) in members.iter() {
+                if !live.contains_key(pid)
+                    && live
+                        .keys()
+                        .any(|child| unsafe { libc::getsid(*child) } == *pid)
+                {
+                    live.insert(*pid, *old);
+                }
+            }
+            *members = live;
+            let mut count = 0;
+            for (pid, known) in members.iter() {
+                count += usize::from(process(*pid)?.as_ref() == Some(known));
+            }
+            Ok(count)
         }
         pub(super) fn contains(&self, pid: u32) -> Result<bool> {
-            let sid = unsafe { libc::getsid(pid.try_into()?) };
-            if sid < 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            Ok(sid == self.0)
+            let pid = pid.try_into()?;
+            self.owns(&self.members.lock().expect("process tree lock"), pid)
         }
-        pub(super) fn stop(&self) -> Result<()> {
-            if self.member(self.0)? && unsafe { libc::killpg(self.0, libc::SIGKILL) } < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.raw_os_error() != Some(libc::ESRCH)
-                    && !(e.raw_os_error() == Some(libc::EPERM) && !self.member(self.0)?)
-                {
-                    return Err(e).context("stop terminal process group");
+        /// `leader` tells if the first process is still an unreaped child, which keeps its number
+        /// and its group valid.
+        pub(super) fn stop(&self, leader: bool) -> Result<()> {
+            self.refresh()?;
+            let kill = |rc: libc::c_int| -> Result<()> {
+                if rc < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if !matches!(e.raw_os_error(), Some(libc::ESRCH | libc::EPERM)) {
+                        return Err(e).context("stop a process of a managed run");
+                    }
+                }
+                Ok(())
+            };
+            if leader {
+                kill(unsafe { libc::killpg(self.leader, libc::SIGKILL) })?;
+            }
+            for (pid, known) in self.members.lock().expect("process tree lock").iter() {
+                // The start time proves that the number still names the same process.
+                if process(*pid)?.as_ref() == Some(known) {
+                    kill(unsafe { libc::kill(*pid, libc::SIGKILL) })?;
                 }
             }
             Ok(())
         }
         pub(super) fn empty(&self) -> Result<bool> {
-            for pid in process_ids()? {
-                if self.member(pid)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        fn member(&self, pid: libc::pid_t) -> Result<bool> {
-            let sid = unsafe { libc::getsid(pid) };
-            if sid >= 0 {
-                return if sid == self.0 {
-                    Ok(!exited_process(pid)?)
-                } else {
-                    Ok(false)
-                };
-            }
-            let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::ESRCH)
-                || (e.raw_os_error() == Some(libc::EPERM) && exited_process(pid)?)
-            {
-                Ok(false)
-            } else {
-                Err(e).context("determine live session membership")
-            }
+            Ok(self.refresh()? == 0)
         }
     }
 }
@@ -536,7 +647,47 @@ mod os {
 
 #[cfg(test)]
 mod tests {
-    use super::InitialCursorQuery;
+    use super::*;
+
+    /// Harnesses start shells in new terminal sessions. They are still part of the run.
+    #[test]
+    #[cfg(unix)]
+    fn a_shell_in_its_own_session_belongs_to_the_run_and_stops_with_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cmd = CommandBuilder::new("/usr/bin/perl");
+        cmd.args([
+            "-MPOSIX",
+            "-e",
+            "if (!fork) { setsid; open my $f, '>', 'pid'; print $f \"$$\\n\"; close $f; exec 'sleep', '60' } sleep 60",
+        ]);
+        cmd.cwd(dir.path());
+        let mut run = Session::spawn(cmd, String::new(), None)?;
+        let read = || {
+            std::fs::read_to_string(dir.path().join("pid"))
+                .ok()?
+                .strip_suffix('\n')?
+                .parse()
+                .ok()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let shell: u32 = loop {
+            if let Some(pid) = read() {
+                break pid;
+            }
+            ensure!(Instant::now() < deadline, "shell did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let pid = libc::pid_t::try_from(shell)?;
+        assert_ne!(unsafe { libc::getsid(pid) }, run.pid as libc::pid_t);
+        assert!(run.contains(shell)?);
+        assert!(!run.contains(std::process::id())?);
+        while !run.stop_and_reaped()? {
+            ensure!(Instant::now() < deadline, "the run did not stop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!run.contains(shell)?);
+        Ok(())
+    }
 
     #[test]
     fn claims_the_initial_cursor_query_once_even_across_reads() {

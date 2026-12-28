@@ -1,3 +1,4 @@
+use crate::home::{self, Sandbox};
 use anyhow::{Context, Result};
 use brigade_core::{
     config::{Agent, Driver, Role, Route, Settings, Workspace},
@@ -5,7 +6,11 @@ use brigade_core::{
 };
 use portable_pty::CommandBuilder;
 use serde_json::json;
-use std::{fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 use tempfile::TempPath;
 
 pub fn launch(
@@ -40,25 +45,31 @@ pub fn launch(
         change policy or start other processes as agents. {} When finished call task_submit. Goal:\n{}",
         task.agent,agent.team,task.scope,match agent.role{
             Role::Master|Role::Pm=>"Propose work for the approved agents with task_create. Scope is a repository path, including for QA; read-only is a role, not a path. An operator starts each task.",
-            Role::Developer=>"Commit your code to the assigned worktree branch. Include the full commit ID in handoffs; submit is not approval.",
-            Role::Qa=>"For a merged handoff, compare the inbox published_sha with your checkout. Record qa_verdict with source task, full SHA and evidence before submission. Send findings with message_send; do not edit the product or approve your own work.",
+            Role::Developer=>"Shell commands run in a macOS sandbox: only this checkout, temporary files and tool caches are open. SwiftPM needs `--disable-sandbox` there. Commit your code to the assigned worktree branch. Include the full commit ID in handoffs; submit is not approval.",
+            Role::Qa=>"For a merged handoff, compare the inbox published_sha with your checkout. Record qa_verdict with source task, full SHA and evidence before submission. Send findings with message_send; do not edit the product or approve your own work. Write your own test files only in the temporary folder ($TMPDIR).",
         },task.title);
+    let mut home = None;
     let mut cmd = match &agent.driver {
         Driver::Copilot => {
+            let rules = Rules::new(ws, settings, agent, task);
+            home = Some(home::create(&run, cwd, rules.sandbox.as_ref())?);
             let mut c = CommandBuilder::new("copilot");
-            c.args([
-                "--disable-builtin-mcps",
-                "--deny-tool=shell(git push)",
-                "--deny-tool=shell(gh pr merge)",
-                "--model",
-                &route.model,
-            ]);
-            match agent.role {
-                Role::Master | Role::Pm => {
-                    c.args(["--deny-tool=shell", "--deny-tool=write"]);
+            // A team must not change tool versions while it works.
+            c.args(["--no-auto-update", "--disable-builtin-mcps"]);
+            c.args(["--model", &route.model]);
+            c.args(rules.deny.iter().map(|r| format!("--deny-tool={r}")));
+            c.args(rules.allow.iter().map(|r| format!("--allow-tool={r}")));
+            c.arg("--excluded-tools");
+            c.args(HIDDEN_TOOLS);
+            if rules.sandbox.is_some() {
+                // The operating system enforces the file rules, so Copilot does not need to guess
+                // paths from the text of a command and stop for a question.
+                c.args(["--allow-all-paths", "--allow-all-urls"]);
+            } else {
+                for folder in &rules.folders {
+                    c.arg("--add-dir");
+                    c.arg(folder);
                 }
-                Role::Qa => c.arg("--deny-tool=write"),
-                Role::Developer => {}
             }
             if let Some(v) = &route.effort {
                 c.args(["--reasoning-effort", v]);
@@ -66,6 +77,8 @@ pub fn launch(
             if let Some(v) = &route.context {
                 c.args(["--context", v]);
             }
+            c.arg("--usage-output-file");
+            c.arg(run.join("usage.json"));
             c.args([
                 "--additional-mcp-config",
                 &format!("@{}", mcp.display()),
@@ -114,7 +127,171 @@ pub fn launch(
     cmd.env("TERM", "xterm-256color");
     cmd.env("BRIGADE_WORKSPACE", &ws.root);
     cmd.env("BRIGADE_RUN_TOKEN", key);
+    if let Some(home) = home {
+        cmd.env("COPILOT_HOME", home);
+    }
     Ok((cmd, mcp))
+}
+
+/// Tools that start other agents or sessions. Brigade is the only scheduler of a team.
+const HIDDEN_TOOLS: &[&str] = &[
+    "task",
+    "read_agent",
+    "list_agents",
+    "write_agent",
+    "stop_agent",
+    "run_dynamic_workflow",
+    "dynamic_workflows_manage",
+    "manage_schedule",
+    "create_session",
+    "send_session_message",
+    "list_sessions",
+    "close_session",
+    "session_store_sql",
+];
+
+/// What one run may do without a question, and what it may never do.
+struct Rules {
+    allow: Vec<String>,
+    deny: Vec<String>,
+    folders: BTreeSet<PathBuf>,
+    sandbox: Option<Sandbox>,
+}
+/// Compilers, package managers and their caches. Work is not possible without them.
+pub(crate) const TOOL_FOLDERS: &[&str] = &[
+    "/bin",
+    "/dev",
+    "/opt/homebrew",
+    "/opt/local",
+    "/sbin",
+    "/usr",
+    "/Applications/Xcode.app",
+    "/Library/Developer",
+    "~/.bun",
+    "~/.cargo",
+    "~/.deno",
+    "~/.gradle",
+    "~/.m2",
+    "~/.npm",
+    "~/.nvm",
+    "~/.pyenv",
+    "~/.rbenv",
+    "~/.rustup",
+    "~/.swiftpm",
+    "~/go",
+    "~/Library/Caches",
+    "~/Library/Developer",
+];
+/// Never open to shell commands, even inside an open folder.
+const PRIVATE: &[&str] = &[
+    "~/.aws",
+    "~/.azure",
+    "~/.config/gh",
+    "~/.copilot",
+    "~/.docker/config.json",
+    "~/.gnupg",
+    "~/.kube",
+    "~/.netrc",
+    "~/.ssh",
+];
+pub(crate) fn existing(folder: &Path) -> Option<PathBuf> {
+    let folder = match folder.strip_prefix("~") {
+        Ok(rest) => PathBuf::from(std::env::var_os("HOME")?).join(rest),
+        Err(_) => folder.to_owned(),
+    };
+    folder.is_dir().then_some(folder)
+}
+impl Rules {
+    fn new(ws: &Workspace, settings: &Settings, agent: &Agent, task: &Task) -> Self {
+        let role = agent.role.name();
+        let custom: Vec<_> = [role, task.agent.as_str()]
+            .into_iter()
+            .filter_map(|who| settings.permissions.get(who))
+            .collect();
+        let mut allow: Vec<String> = match agent.role {
+            Role::Master | Role::Pm => vec![],
+            // Copilot does not apply a write rule with a path to shell redirection. The hook checks
+            // the scope of edits, and the merge checks the scope of the commit.
+            Role::Developer | Role::Qa => vec!["shell".into(), "write".into()],
+        };
+        if let Some(list) = custom.iter().rev().find_map(|p| p.allow.as_ref()) {
+            allow.clone_from(list);
+        }
+        // Agents work without your GitHub account unless you allow a `gh` command.
+        let github = allow.iter().any(|r| r.starts_with("shell(gh"));
+        let mut deny = vec!["shell(git push)".into(), "shell(gh pr merge)".into()];
+        if !github {
+            // `shell(gh)` would match only `gh` without a subcommand.
+            deny.push("shell(gh:*)".into());
+        }
+        match agent.role {
+            Role::Master | Role::Pm => deny.extend(["shell".into(), "write".into()]),
+            Role::Developer | Role::Qa => {}
+        }
+        deny.extend(custom.iter().flat_map(|p| p.deny.iter().cloned()));
+        allow.push("brigade".into());
+        let mut folders: BTreeSet<_> = custom
+            .iter()
+            .flat_map(|p| &p.paths)
+            .filter_map(|p| existing(p))
+            .collect();
+        let shell = matches!(agent.role, Role::Developer | Role::Qa);
+        let sandboxed = custom.iter().rev().find_map(|p| p.sandbox).unwrap_or(true);
+        let sandbox = (shell && sandboxed).then(|| {
+            let mut open: Vec<_> = folders.iter().cloned().collect();
+            let caches = ["~/Library/Caches", "~/Library/Developer"];
+            open.extend(caches.iter().filter_map(|p| existing(Path::new(p))));
+            // Only the host changes the workspace. The checkout inside it stays open. Copilot
+            // itself protects its hooks from sandboxed commands.
+            let own = [
+                "run/operator.key",
+                "state.db",
+                "state.db-shm",
+                "state.db-wal",
+                "workspace.yaml",
+                "knowledge",
+                "roles",
+                ".git",
+            ];
+            let mut closed: Vec<_> = own.iter().map(|p| ws.dir.join(p)).collect();
+            let rules = ["config.json", "settings.json"];
+            let home = ws.run_dir(task.id).join("copilot");
+            closed.extend(rules.iter().map(|p| home.join(p)));
+            closed.extend(
+                settings
+                    .repos
+                    .values()
+                    .map(|r| ws.root.join(&r.path))
+                    .filter(|p| !ws.dir.starts_with(p)),
+            );
+            let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            closed.extend(
+                PRIVATE
+                    .iter()
+                    .filter_map(|p| Some(home.join(Path::new(p).strip_prefix("~").ok()?))),
+            );
+            // Hooks run in the sandbox too. They need this program and the address of the host.
+            let mut readable: Vec<_> = std::env::current_exe().into_iter().collect();
+            readable.push(ws.dir.join("run/endpoint.json"));
+            Sandbox {
+                open,
+                readable,
+                closed,
+            }
+        });
+        if shell {
+            folders.extend(TOOL_FOLDERS.iter().filter_map(|p| existing(Path::new(p))));
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let programs = std::env::split_paths(&path).filter(|p| p.is_absolute() && p.is_dir());
+            folders.extend(programs);
+        }
+        Self {
+            allow,
+            deny,
+            folders,
+            sandbox,
+        }
+    }
 }
 // Do not pass the daemon's ambient API, git, cloud, or SSH agent credentials.
 pub(crate) fn minimal_env(cmd: &mut CommandBuilder) {

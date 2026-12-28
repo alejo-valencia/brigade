@@ -32,6 +32,7 @@ checkout's local `info/exclude`.
 ## Configure and operate
 
 ```sh
+brigade doctor
 brigade config show
 brigade config set /max_runs 3
 brigade config set /max_minutes 20
@@ -209,9 +210,65 @@ routing:
 arguments. No shell evaluates them. A custom driver must accept the specified
 arguments and start Brigade's MCP bridge inside its managed session.
 
-Brigade does not change Copilot's permission mode yet. Agents use the mode in
-your own Copilot settings: with `manual`, a run waits for your approval in its
-terminal; with `allow-all`, only the actions that Brigade denies are blocked.
+### Permissions and the sandbox
+
+Every Copilot run gets its own Copilot home folder. Your personal permission
+mode, hooks and MCP servers do not apply to agents. Brigade keeps your
+co-author preference for commits and removes the folder when the run ends.
+
+| Role | May do without a question | Never |
+| --- | --- | --- |
+| master, pm | Brigade tools | Shell commands, file changes |
+| developer | Shell commands, edits inside the task scope | `git push`, any `gh` command |
+| qa | Shell commands, own test files in `$TMPDIR` | Edits in the checkout, `git push`, any `gh` command |
+
+Shell commands of developers and QA run in the **macOS sandbox**. They can use
+the checkout, temporary files, the internet, local ports, and the usual tool
+folders and caches (Xcode, Homebrew, Cargo, npm, Gradle and others). They cannot
+read your other files, your keys, your GitHub sign-in, the workspace settings or
+your own copies of the repositories. The sandbox can read package registry
+settings such as `~/.npmrc`, because builds need them. SwiftPM starts its own
+sandbox, so agents must use `swift build --disable-sandbox`.
+
+Change the rules for a role or for one agent with `config apply` or `config set`:
+
+```yaml
+permissions:
+  developer:
+    deny: ["shell(npm publish)"]     # added to the built-in list
+    paths: ["~/Library/Android/sdk"] # more folders to use
+  web-qa:
+    allow: ["shell(npm test:*)"]     # replaces the built-in list
+  ios-dev:
+    sandbox: false                   # only if a tool cannot run in the sandbox
+```
+
+The rules use Copilot's own syntax (`copilot help permissions`). Without the
+sandbox, Copilot asks before a command uses a path or a web address that is not
+open. The board then shows that the agent needs you: attach, answer, and detach.
+
+These checks stop mistakes early. The final guard is the merge: Brigade checks
+the scope and the tests of the exact commit, whatever happened before.
+
+### Credits
+
+Brigade reads the credits of each run while it works. `status` shows them for
+each task. New workspaces have these limits, in AI credits (AIC):
+
+```yaml
+limits: {run_aic: 100, goal_aic: 500, day_aic: 2000}
+```
+
+A run stops at `run_aic`. When a goal (a first task and everything that follows
+from it) or the last 24 hours reach their limit, no new work starts. Work that
+is already running continues to its own limit, so the total can be a little
+higher. Change a limit with `brigade config set /limits/run_aic 60`.
+
+### Check the setup
+
+`brigade doctor` checks Git, the Copilot CLI and its sign-in, each repository,
+the test commands, the model catalog, the limits and the sandbox. It names each
+problem with its solution and uses no credits.
 
 ## Release readiness
 
@@ -236,7 +293,9 @@ Agents use the stdio Model Context Protocol (MCP) interface to read their
 brief and contacts, propose tasks, send messages, read their inbox, submit
 work, or request an allowed cancellation. Messages are data. They grant no
 permissions and Brigade does not type them into a busy terminal.
-`inbox_read` also returns `published_sha` for each message. Brigade reads it
+A busy agent gets a short notice after its next tool call when a new message
+arrives. `inbox_read` returns the unread messages of an agent and marks them as
+read. It also returns `published_sha` for each message. Brigade reads it
 from the sender's task at the time of the read, not from the message text.
 It is null until that task is merged. When verifying a published handoff,
 compare the full SHA with the QA checkout; a merge is not a QA sign-off.

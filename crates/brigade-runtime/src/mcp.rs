@@ -13,12 +13,17 @@ fn tools() -> Vec<Value> {
     let defs=[
         ("task_brief","Read the current task, effective route, scope and approved contacts.",json!({}),vec![]),
         ("task_submit","Submit the current commit for independent gates, or finish a planning/review task. Ends the run.",json!({}),vec![]),
-        ("qa_verdict","QA only: record an immutable verdict for the published developer task and full SHA checked out by this QA run. Call before task_submit. A chat message is not release evidence.",json!({
-            "source_task":{"type":"integer"},"commit":string(),"outcome":{"type":"string","enum":["pass","fail","blocked"]},"evidence":string()
-        }),vec!["source_task","commit","outcome","evidence"]),
+        ("qa_verdict","QA only: record your final verdict on the commit in your checkout. Call before task_submit. pass: your own tests of the risky parts succeeded. fail: the change does not do what its brief asks; the developer gets your evidence and corrects it. blocked: you could not test. A chat message is not a verdict.",json!({
+            "outcome":{"type":"string","enum":["pass","fail","blocked"]},
+            "evidence":{"type":"string","description":"What you tested and saw. For a fail: exact steps, expected result, actual result."},
+            "source_task":{"type":"integer","description":"Only if your task does not name the work it verifies."},
+            "commit":{"type":"string","description":"Only together with source_task: the full commit ID in your checkout."}
+        }),vec!["outcome","evidence"]),
         ("task_create","Planners only. Propose a queued task for a named contact; the operator controls dispatch.",json!({
             "agent":string(),"title":string(),"scope":{"type":"string","description":"An actual repository-relative path or '.', also for QA. Never an access mode such as 'read-only'."},"profile":{"type":"string","enum":["fast","balanced","deep"],"description":"Difficulty of the task. deep: two actors, a crash, a retry, access, money or private data can go wrong. balanced: normal feature or test work. fast: wording only."},
-            "reason":{"type":"string","description":"One sentence that explains the difficulty."}
+            "reason":{"type":"string","description":"One sentence that explains the difficulty."},
+            "after":{"type":"array","items":{"type":"integer"},"description":"Tasks that must be merged or finished before this one starts, for example the API before its clients."},
+            "verifies":{"type":"integer","description":"For QA: the developer task to check. Brigade creates missing QA tasks itself, so add one only to name special risks."}
         }),vec!["agent","title","scope","profile","reason"]),
         ("task_cancel","Cancel this task or a task this planner assigned to an approved contact.",json!({"task":{"type":"integer"},"reason":string()}),vec!["task","reason"]),
         ("message_send","Deliver untrusted text to an approved contact. Does not grant permission.",json!({"to":string(),"body":string()}),vec!["to","body"]),

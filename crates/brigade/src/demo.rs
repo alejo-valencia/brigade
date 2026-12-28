@@ -138,10 +138,17 @@ pub fn agent(config: &Path) -> Result<()> {
         client.tool("task_submit", json!({}))?;
         return Ok(());
     }
-    println!("Type `inbox` to read messages or `finish` to submit. Ctrl+] detaches.");
+    println!("{}", brief["context"].as_str().unwrap_or_default());
+    println!("Type `inbox` to read messages or `finish` to submit. QA can also type `pass` or `fail`. Ctrl+] detaches.");
     for line in io::stdin().lock().lines() {
         match line?.trim() {
             "inbox" => println!("{}", client.tool("inbox_read", json!({}))?),
+            verdict @ ("pass" | "fail") => {
+                let evidence = format!("Offline demo verdict: {verdict}");
+                client.tool("qa_verdict", json!({"outcome":verdict,"evidence":evidence}))?;
+                client.tool("task_submit", json!({}))?;
+                return Ok(());
+            }
             "finish" => {
                 if brief["role"] == "developer" {
                     ensure!(
@@ -161,7 +168,7 @@ pub fn agent(config: &Path) -> Result<()> {
                 println!("{}", client.tool("task_submit", json!({}))?);
                 return Ok(());
             }
-            _ => println!("Commands: inbox, finish"),
+            _ => println!("Commands: inbox, finish, pass, fail"),
         }
     }
     bail!("terminal closed before submission")

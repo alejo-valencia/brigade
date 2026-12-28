@@ -8,12 +8,14 @@ use brigade_core::{
     config::{Driver, Profile, Role, Settings, Workspace},
     git,
     selection::{self, Decision},
-    store::{State, Store, Task},
+    store::{Link, NewTask, Relation, State, Store, Task},
 };
 use serde_json::{json, Value};
+mod flow;
 mod gate;
 mod hook;
 mod review;
+pub(crate) use flow::work;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -45,6 +47,17 @@ struct Review {
     plan: MergePlan,
 }
 
+/// Work that an operator or a planner asks for.
+struct Order<'a> {
+    parent: Option<i64>,
+    agent: &'a str,
+    title: &'a str,
+    scope: &'a str,
+    profile: Option<Profile>,
+    after: &'a [i64],
+    verifies: Option<i64>,
+}
+
 /// A submitted run that may finish its last turn before it ends.
 struct Retire {
     until: Instant,
@@ -68,6 +81,12 @@ pub(crate) struct Host {
     /// The newest message that each run was told about.
     noticed: BTreeMap<i64, i64>,
     reminders: BTreeMap<i64, u8>,
+    /// Automatic steps: what is starting, what failed for now, and when to look again.
+    starting: BTreeSet<i64>,
+    held: BTreeMap<i64, flow::Held>,
+    heads: BTreeMap<String, (String, Instant)>,
+    next_jobs: Instant,
+    paused: bool,
     checking: BTreeSet<i64>,
     gates: BTreeMap<i64, gate::GateSession>,
     receiving: BTreeSet<i64>,
@@ -100,6 +119,11 @@ impl Host {
             attention: BTreeMap::new(),
             noticed: BTreeMap::new(),
             reminders: BTreeMap::new(),
+            starting: BTreeSet::new(),
+            held: BTreeMap::new(),
+            heads: BTreeMap::new(),
+            next_jobs: Instant::now(),
+            paused: false,
             checking: BTreeSet::new(),
             gates: BTreeMap::new(),
             receiving: BTreeSet::new(),
@@ -161,14 +185,16 @@ impl Host {
         }
         Ok(None)
     }
-    fn add(
-        &mut self,
-        parent: Option<i64>,
-        agent: &str,
-        title: &str,
-        scope: &str,
-        p: Option<Profile>,
-    ) -> Result<i64> {
+    fn add(&mut self, order: Order<'_>) -> Result<i64> {
+        let Order {
+            parent,
+            agent,
+            title,
+            scope,
+            profile: p,
+            after,
+            verifies,
+        } = order;
         let a = self
             .cfg
             .agents
@@ -180,6 +206,25 @@ impl Host {
             ensure!(git::valid_scope(scope) && root.join(scope).exists(),
                 "QA scope must be an existing repository path (or '.'); read-only is a role, not a scope");
         }
+        let link = verifies
+            .map(|task| -> Result<_> {
+                let dev = self.db.task(task)?;
+                ensure!(
+                    flow::reviewer(&a.role)
+                        && dev.repo == a.repo
+                        && self
+                            .cfg
+                            .agents
+                            .get(&dev.agent)
+                            .is_some_and(|d| d.role == Role::Developer),
+                    "a QA task can verify only a developer task of its own repository"
+                );
+                Ok(Link {
+                    relation: Relation::Verifies,
+                    task,
+                })
+            })
+            .transpose()?;
         let baseline = selection::role_profile(&a.role);
         let profile = match p {
             Some(profile) => profile,
@@ -190,7 +235,16 @@ impl Host {
             }
             None => baseline,
         };
-        self.db.create(parent, agent, a, title, scope, &profile)
+        self.db.create(NewTask {
+            parent,
+            agent,
+            member: a,
+            title,
+            scope,
+            profile,
+            link,
+            after,
+        })
     }
     fn choose(&self, t: &Task) -> Result<Decision> {
         let agent = &self.cfg.agents[&t.agent];
@@ -259,7 +313,19 @@ impl Host {
         let a = &self.cfg.agents[&t.agent];
         let route = decision.route.as_ref().context("missing selected route")?;
         let key = uuid::Uuid::new_v4().to_string();
-        let (cmd, mcp) = drivers::launch(&self.ws, &self.cfg, a, t, route, cwd, &key)?;
+        let context = self.context(t)?;
+        let (cmd, mcp) = drivers::launch(
+            &self.ws,
+            &drivers::Launch {
+                settings: &self.cfg,
+                agent: a,
+                task: t,
+                route,
+                cwd,
+                key: &key,
+                context: &context,
+            },
+        )?;
         let session = Session::spawn(cmd, key, Some(mcp))?;
         self.db
             .start(t.id, source, a.driver.id(), decision, session.pid)?;
@@ -289,7 +355,7 @@ impl Host {
         let a = &self.cfg.agents[&t.agent];
         match call {
             Tool::TaskBrief {} => Ok(
-                json!({"task":t,"role":a.role,"contacts":a.contacts,"team":a.team,
+                json!({"task":t,"context":self.context(&t)?,"role":a.role,"contacts":a.contacts,"team":a.team,
                 "directory":a.contacts.iter().map(|id|(id,&self.cfg.agents[id])).collect::<BTreeMap<_,_>>(),
                 "repositories":self.cfg.repos.keys().collect::<Vec<_>>(),
                 "route":self.db.run_route(id)?,"allowed_agents":if matches!(a.role,Role::Master|Role::Pm){a.contacts.iter().filter(|c|c.as_str()!="master").collect::<Vec<_>>()}else{vec![]},
@@ -301,6 +367,8 @@ impl Host {
                 scope,
                 profile,
                 reason,
+                after,
+                verifies,
             } => {
                 ensure!(
                     matches!(a.role, Role::Master | Role::Pm)
@@ -328,7 +396,15 @@ impl Host {
                     !reason.trim().is_empty() && reason.len() <= 512,
                     "explain the difficulty in one sentence (up to 512 bytes)"
                 );
-                let child = self.add(Some(id), &agent, &title, &scope, Some(profile))?;
+                let child = self.add(Order {
+                    parent: Some(id),
+                    agent: &agent,
+                    title: &title,
+                    scope: &scope,
+                    profile: Some(profile),
+                    after: &after,
+                    verifies,
+                })?;
                 self.db.event(child, "difficulty.stated", &reason)?;
                 Ok(json!({"id":child,"state":"queued"}))
             }
@@ -383,6 +459,13 @@ impl Host {
             None,
         )?;
         self.reviews.remove(&id);
+        self.held.remove(&id);
+        // Nobody needs the QA result of canceled work.
+        for qa in self.db.linked(Relation::Verifies, id)? {
+            if matches!(qa.state, State::Queued | State::Preparing | State::Running) {
+                self.cancel(qa.id, &format!("task {id} was canceled"))?;
+            }
+        }
         if let Some(run) = self.sessions.get_mut(&id) {
             run.request_stop()?;
         }
@@ -430,7 +513,8 @@ impl Host {
         run.observe()?;
         if let Some(status) = run.exited()? {
             let t = self.db.task(id)?;
-            if let (Some(repo), Some(start)) = (&t.repo, &t.base) {
+            let writes = self.cfg.agents[&t.agent].role == Role::Developer;
+            if let (true, Some(repo), Some(start)) = (writes, &t.repo, &t.base) {
                 let r = &self.cfg.repos[repo];
                 match git::base(&self.ws.root.join(&r.path), &r.branch) {
                     Ok(now) if &now != start => self.db.event(
@@ -517,6 +601,7 @@ impl Host {
         self.sessions.is_empty()
             && self.gates.is_empty()
             && self.preparing.is_empty()
+            && self.starting.is_empty()
             && self.checking.is_empty()
             && self.receiving.is_empty()
     }
@@ -607,8 +692,13 @@ impl Host {
             }
             Request::Status => {
                 let live:BTreeMap<_,_>=self.sessions.iter().map(|(id,r)|(*id,json!({"pid":r.pid,"attached":r.attached(),"elapsed_s":r.since.elapsed().as_secs(),"preview":r.tail(),"needs_you":self.attention.get(id)}))).collect();
+                let mut tasks = self.db.cards()?;
+                for card in &mut tasks {
+                    self.describe(card)?;
+                }
                 Ok(
-                    json!({"workspace":self.ws.root,"agents":self.cfg.agents,"tasks":self.db.cards()?,"live":live,"preparing":self.preparing,"day_aic":self.db.day_aic()?}),
+                    json!({"workspace":self.ws.root,"agents":self.cfg.agents,"tasks":tasks,"live":live,"preparing":self.preparing,
+                    "day_aic":self.db.day_aic()?,"automatic":self.automatic()}),
                 )
             }
             Request::Add {
@@ -616,7 +706,18 @@ impl Host {
                 title,
                 scope,
                 profile,
-            } => Ok(json!({"id":self.add(None,&agent,&title,&scope,profile)?,"state":"queued"})),
+                after,
+                verifies,
+            } => Ok(
+                json!({"id":self.add(Order{parent:None,agent:&agent,title:&title,scope:&scope,profile,after:&after,verifies})?,"state":"queued"}),
+            ),
+            Request::Retest { task } => {
+                Ok(json!({"id":self.retest(task)?,"state":"queued","verifies":task}))
+            }
+            Request::Pause { paused } => {
+                self.paused = paused;
+                Ok(json!({"automatic":self.automatic()}))
+            }
             Request::Events { task } => Ok(json!(self.db.events(task)?)),
             Request::ReleaseCheck { repo, commit } => {
                 let spec = self
@@ -678,6 +779,8 @@ impl Host {
                 bail!("agent tool requires a live run")
             }
             Request::Merge { .. }
+            | Request::Undo { .. }
+            | Request::Move { .. }
             | Request::Review { .. }
             | Request::Start { .. }
             | Request::Ask { .. } => {
@@ -738,6 +841,51 @@ fn overlaps(a: &str, b: &str) -> bool {
         || b.strip_prefix(a).is_some_and(|s| s.starts_with('/'))
 }
 
+/// Which files a run starts with.
+enum Origin {
+    Head,
+    /// The submitted commit of another task, for QA.
+    Review(Task),
+    /// The rejected commit of the same developer.
+    Correction {
+        of: Task,
+        conflict: bool,
+    },
+}
+impl Host {
+    fn origin(&self, t: &Task) -> Result<Origin> {
+        let Some(link) = self.db.link(t.id)? else {
+            return Ok(Origin::Head);
+        };
+        Ok(match link.relation {
+            Relation::Verifies => {
+                let dev = self.db.current(link.task)?;
+                if dev.state == State::Submitted {
+                    Origin::Review(dev)
+                } else {
+                    Origin::Head
+                }
+            }
+            Relation::Corrects => Origin::Correction {
+                of: self.db.task(link.task)?,
+                conflict: self
+                    .db
+                    .rejection(link.task)?
+                    .is_some_and(|r| r.contains("\"conflict\"")),
+            },
+            Relation::Undoes => bail!("Brigade builds this change itself"),
+        })
+    }
+}
+fn change<'a>(t: &'a Task, store: &'a Path) -> Result<git::Change<'a>> {
+    Ok(git::Change {
+        store,
+        base: t.base.as_deref().context("missing base")?,
+        sha: t.sha.as_deref().context("missing submitted commit")?,
+        scope: &t.scope,
+    })
+}
+
 fn start(shared: &Arc<Mutex<Host>>, mut host: MutexGuard<Host>, id: i64) -> Result<Value> {
     let task = host.db.task(id)?;
     ensure!(task.state == State::Queued, "task is not queued");
@@ -745,6 +893,10 @@ fn start(shared: &Arc<Mutex<Host>>, mut host: MutexGuard<Host>, id: i64) -> Resu
         host.db.event(id, "start.refused", &why)?;
         bail!("{why}");
     }
+    if let Some(why) = host.not_ready(&task)? {
+        bail!("{why}");
+    }
+    let origin = host.origin(&task)?;
     let decision = host.choose(&task)?;
     if decision.route.is_none() {
         host.db
@@ -763,16 +915,36 @@ fn start(shared: &Arc<Mutex<Host>>, mut host: MutexGuard<Host>, id: i64) -> Resu
     let checkout = (|| -> Result<_> {
         if let Some((name, spec)) = spec {
             let source = ws.root.join(spec.path);
-            let base = git::base(&source, &spec.branch)?;
             let dest = ws.tree(&name, id);
-            let stamp = git::prepare_task(
-                &source,
-                &dest,
-                &ws.review_store(id),
-                id,
-                &spec.branch,
-                &base,
-            )?;
+            let store = ws.review_store(id);
+            let head = git::base(&source, &spec.branch)?;
+            let fresh = || git::prepare_task(&source, &dest, &store, id, &spec.branch, &head);
+            let previous = |t: &Task| ws.review_store(t.id);
+            let (base, stamp) = match &origin {
+                Origin::Head => {
+                    let stamp = fresh()?;
+                    (head, stamp)
+                }
+                Origin::Review(dev) => {
+                    let from = previous(dev);
+                    let change = change(dev, &from)?;
+                    git::prepare_review(change, &dest, id)?;
+                    (change.sha.to_owned(), "qa".to_owned())
+                }
+                Origin::Correction { of, conflict } => {
+                    let from = previous(of);
+                    let change = change(of, &from)?;
+                    if *conflict || change.base != head {
+                        let stamp = fresh()?;
+                        git::offer_previous(change, &dest)?;
+                        (head, stamp)
+                    } else {
+                        git::prepare_correction(change, &dest, &store, id)?;
+                        let stamp = git::settings_stamp(&source, &spec.branch)?;
+                        (change.base.to_owned(), stamp)
+                    }
+                }
+            };
             Ok((dest, Some((base, stamp))))
         } else {
             let dest = ws.run_dir(id).join("planning");
@@ -853,6 +1025,8 @@ pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Re
                 Some(commit),
             )?;
             h.retire(&task);
+            let sent = h.db.task(id)?;
+            h.plan_reviews(&sent)?;
             return Ok(json!({"state":"submitted","sha":commit}));
         }
         let Request::Tool { call } = env.request else {
@@ -869,7 +1043,7 @@ pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Re
             evidence,
         } = call
         {
-            return review::verdict(shared, h, id, source_task, &commit, outcome, &evidence);
+            return review::verdict(shared, h, id, source_task, commit, outcome, &evidence);
         }
         let res = h.tool(id, call);
         if let Err(e) = &res {
@@ -881,8 +1055,25 @@ pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Re
         Request::Review { task, diff } => return gate::inspect(shared, h, task, diff, pid),
         Request::Start { task } => return start(shared, h, task),
         Request::Ask { goal } => {
-            let id = h.add(None, "master", &goal, ".", None)?;
+            let id = h.add(Order {
+                parent: None,
+                agent: "master",
+                title: &goal,
+                scope: ".",
+                profile: None,
+                after: &[],
+                verifies: None,
+            })?;
             return start(shared, h, id);
+        }
+        Request::Undo { task } => {
+            drop(h);
+            return Ok(json!({"id":flow::undo(shared, task)?,"undoes":task}));
+        }
+        Request::Move { task } => {
+            drop(h);
+            let t = flow::update(shared, task)?;
+            return Ok(json!({"id":task,"state":t.state,"base":t.base,"commit":t.sha}));
         }
         Request::Merge {
             task,
@@ -905,6 +1096,10 @@ pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Re
             &format!("commit or review ID did not match; operator PID {pid}"),
         )?;
         bail!("stale or mismatched approval; inspect `brigade review {task}` and approve its commit and review ID")
+    }
+    if let Some(why) = h.qa_refusal(&t)? {
+        h.db.event(task, "approval.rejected", &why)?;
+        bail!("QA has not passed this commit: {why}");
     }
     let approved = h.reviews.remove(&task).context("missing gate review")?;
     h.db.event(
@@ -931,6 +1126,7 @@ pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Re
         h.db.event(task, "gate.rejected", &format!("{e:#}"))?;
         return Err(e);
     }
+    h.heads.remove(&plan.repo);
     let cfg = h.cfg.clone();
     let children = h.db.merged(&t, &commit, &cfg)?;
     Ok(json!({"id":task,"state":"merged","sha":commit,"queued":children}))

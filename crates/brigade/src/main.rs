@@ -73,6 +73,12 @@ enum Action {
         scope: String,
         #[arg(long, value_enum)]
         profile: Option<Tier>,
+        /// Start only after this task is merged or finished. Repeat for more tasks.
+        #[arg(long, value_name = "TASK")]
+        after: Vec<i64>,
+        /// For a QA agent: the developer task to check.
+        #[arg(long, value_name = "TASK")]
+        verifies: Option<i64>,
     },
     /// Start an approved task in a new PTY.
     Start { task: i64 },
@@ -104,6 +110,16 @@ enum Action {
         #[arg(long, help = "ID from `brigade review <task>`")]
         review: String,
     },
+    /// Ask QA to check submitted work again. Reopens rejected work.
+    Retest { task: i64 },
+    /// Build a change that takes a merged task back. It needs tests, QA and approval like any other.
+    Undo { task: i64 },
+    /// Replay submitted work on the current head of its branch. Automatic work does this itself.
+    Update { task: i64 },
+    /// Stop automatic tests, QA and corrections. Running sessions continue.
+    Pause,
+    /// Continue automatic tests, QA and corrections.
+    Resume,
     /// Read the audit trail for one task.
     Events { task: i64 },
     /// Check that all required QA agents passed the exact published branch head. Does not deploy.
@@ -318,6 +334,12 @@ fn setup(
             }
         }
     }
+    eprintln!(
+        "Before a merge: tests, then a QA pass, then your approval. Automatic work: {}.",
+        serde_json::to_value(s.autostart)?
+            .as_str()
+            .unwrap_or_default()
+    );
     eprintln!("Harness: {}\nAgents: {}\nMerge triggers: {:?}\nDocument paths: {:?}\nNo agent starts during setup.",
         driver.id(),s.agents.keys().cloned().collect::<Vec<_>>().join(", "),s.on_merge.keys().collect::<Vec<_>>(),s.doc_paths);
     if !yes
@@ -409,12 +431,21 @@ fn execute() -> Result<()> {
             title,
             scope,
             profile,
+            after,
+            verifies,
         } => Request::Add {
             agent,
             title,
             scope,
             profile: profile.map(Into::into),
+            after,
+            verifies,
         },
+        Action::Retest { task } => Request::Retest { task },
+        Action::Undo { task } => Request::Undo { task },
+        Action::Update { task } => Request::Move { task },
+        Action::Pause => Request::Pause { paused: true },
+        Action::Resume => Request::Pause { paused: false },
         Action::Attach { agent, line } => {
             let id = ui::resolve_live(&ws, &agent)?;
             return if let Some(text) = line {

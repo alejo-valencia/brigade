@@ -42,6 +42,26 @@ pub enum Request {
         title: String,
         scope: String,
         profile: Option<Profile>,
+        #[serde(default)]
+        after: Vec<i64>,
+        #[serde(default)]
+        verifies: Option<i64>,
+    },
+    /// Ask QA to judge a submission again.
+    Retest {
+        task: i64,
+    },
+    /// Build a change that takes a merged task back.
+    Undo {
+        task: i64,
+    },
+    /// Replay a submission on the current head of its target branch.
+    Move {
+        task: i64,
+    },
+    /// Stop or continue automatic tests, QA and corrections.
+    Pause {
+        paused: bool,
     },
     Ask {
         goal: String,
@@ -118,6 +138,9 @@ pub struct HookCall {
     /// Files that an edit tool would change.
     pub paths: Vec<String>,
     pub message: Option<String>,
+    /// A finished shell command and the end of its result.
+    pub command: Option<String>,
+    pub result: Option<String>,
     pub usage: Option<Usage>,
 }
 pub(crate) fn upload_name(id: uuid::Uuid) -> String {
@@ -134,8 +157,11 @@ pub enum Tool {
     TaskBrief {},
     TaskSubmit {},
     QaVerdict {
-        source_task: i64,
-        commit: String,
+        /// Both are known for a QA task that names the work it verifies.
+        #[serde(default)]
+        source_task: Option<i64>,
+        #[serde(default)]
+        commit: Option<String>,
         outcome: QaOutcome,
         evidence: String,
     },
@@ -146,6 +172,10 @@ pub enum Tool {
         /// The planner's own estimate of the difficulty, and why.
         profile: Profile,
         reason: String,
+        #[serde(default)]
+        after: Vec<i64>,
+        #[serde(default)]
+        verifies: Option<i64>,
     },
     TaskCancel {
         task: i64,

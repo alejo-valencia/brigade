@@ -313,3 +313,110 @@ fn required_checkout_filters_are_rejected_before_a_harness_starts() {
     .unwrap_err();
     assert!(error.to_string().contains("checkout filter"), "{error:#}");
 }
+
+fn submitted(c: &Copies, path: &str, contents: &[u8]) -> String {
+    let (sha, pack) = c.edit(path, contents);
+    git::accept_submission(&c.vault, pack.path(), &c.base, &sha, path).unwrap();
+    sha
+}
+fn change<'a>(c: &'a Copies, sha: &'a str, scope: &'a str) -> git::Change<'a> {
+    git::Change {
+        store: &c.vault,
+        base: &c.base,
+        sha,
+        scope,
+    }
+}
+
+#[test]
+fn a_correction_continues_from_the_rejected_commit_and_submits_the_whole_change() {
+    let c = Copies::new();
+    let rejected = submitted(&c, "new.txt", b"first try\n");
+    let dir = c._tmp.path();
+    let (qa, fix, store) = (dir.join("qa"), dir.join("fix"), dir.join("fix data"));
+    git::prepare_review(change(&c, &rejected, "new.txt"), &qa, 10).unwrap();
+    assert_eq!(git::git(&qa, &["rev-parse", "HEAD"]).unwrap(), rejected);
+    git::verify_unchanged(
+        git::Tested::Submitted(change(&c, &rejected, "new.txt")),
+        &rejected,
+        &qa,
+    )
+    .unwrap();
+    git::prepare_correction(change(&c, &rejected, "new.txt"), &fix, &store, 11).unwrap();
+    fs::write(fix.join("new.txt"), "second try\n").unwrap();
+    git::config_commit(&fix, &["new.txt"], "Correct it").unwrap();
+    let pack = tempfile::NamedTempFile::new().unwrap();
+    let sha = git::export_submission(&fix, &c.base, pack.as_file()).unwrap();
+    git::accept_submission(&store, pack.path(), &c.base, &sha, "new.txt").unwrap();
+    let promotion = git::test_commit(&store, &c.base, &sha, "new.txt", |_| Ok(())).unwrap();
+    git::fast_forward(
+        &c.target,
+        "main",
+        &c.base,
+        &sha,
+        &c.stamp,
+        promotion,
+        || Ok(()),
+    )
+    .unwrap();
+    assert_eq!(fs::read(c.target.join("new.txt")).unwrap(), b"second try\n");
+}
+
+#[test]
+fn parallel_changes_move_to_the_new_head_and_conflicts_publish_nothing() {
+    let c = Copies::with_target(|repo| {
+        fs::write(repo.join("list.txt"), "a\nb\nc\nd\ne\nf\n").unwrap();
+        git::config_commit(repo, &["list.txt"], "Add a list").unwrap();
+    });
+    let sha = submitted(&c, "list.txt", b"a\nb\nc\nd\ne\nLAST\n");
+    // Someone else's change to the same file lands first.
+    fs::write(c.target.join("list.txt"), "FIRST\nb\nc\nd\ne\nf\n").unwrap();
+    git::config_commit(&c.target, &["list.txt"], "Land first").unwrap();
+    let head = git::base(&c.target, "main").unwrap();
+    let store = c._tmp.path().join("moved");
+    let moved = git::restack(change(&c, &sha, "list.txt"), &c.target, "main", &store).unwrap();
+    let git::Moved::Clean {
+        base,
+        sha,
+        stamp,
+        shared,
+    } = moved
+    else {
+        panic!("unexpected conflict")
+    };
+    assert_eq!(
+        (base.as_str(), shared),
+        (head.as_str(), vec!["list.txt".into()])
+    );
+    assert_eq!(git::base(&c.target, "main").unwrap(), head);
+    let promotion = git::test_commit(&store, &base, &sha, "list.txt", |_| Ok(())).unwrap();
+    git::fast_forward(&c.target, "main", &base, &sha, &stamp, promotion, || Ok(())).unwrap();
+    assert_eq!(
+        fs::read(c.target.join("list.txt")).unwrap(),
+        b"FIRST\nb\nc\nd\ne\nLAST\n"
+    );
+    // Taking the change back keeps the work that landed around it.
+    let undo = c._tmp.path().join("undo");
+    let moved = git::revert(&c.target, "main", (&base, &sha), "Undo it", &undo).unwrap();
+    let git::Moved::Clean {
+        base, sha, stamp, ..
+    } = moved
+    else {
+        panic!("unexpected conflict")
+    };
+    let promotion = git::test_commit(&undo, &base, &sha, "list.txt", |_| Ok(())).unwrap();
+    git::fast_forward(&c.target, "main", &base, &sha, &stamp, promotion, || Ok(())).unwrap();
+    assert_eq!(
+        fs::read(c.target.join("list.txt")).unwrap(),
+        b"FIRST\nb\nc\nd\ne\nf\n"
+    );
+    // A second change to the same line cannot be merged without a decision.
+    let other = submitted(&c, "list.txt", b"OTHER\nb\nc\nd\ne\nLAST\n");
+    let store = c._tmp.path().join("conflict");
+    let moved = git::restack(change(&c, &other, "list.txt"), &c.target, "main", &store).unwrap();
+    let git::Moved::Conflict { files, .. } = moved else {
+        panic!("expected a conflict")
+    };
+    assert_eq!(files, ["list.txt"]);
+    assert!(!store.exists());
+}

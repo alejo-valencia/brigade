@@ -1,7 +1,10 @@
 use super::{Host, MergePlan, Review};
 use crate::{drivers, terminal::Session};
 use anyhow::{bail, ensure, Context, Result};
-use brigade_core::{git, store::State};
+use brigade_core::{
+    git,
+    store::{Rejection, State},
+};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -155,6 +158,48 @@ pub(super) fn inspect(
     Ok(response)
 }
 
+/// The test command ran and reported a failure. Every other error says nothing about the change.
+#[derive(Debug)]
+pub(super) struct TestsFailed(String);
+impl std::fmt::Display for TestsFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for TestsFailed {}
+
+/// Run the repository's test command on a submission, before QA spends credits on it.
+pub(super) fn test(shared: &Arc<Mutex<Host>>, id: i64) -> Result<()> {
+    let (plan, t, workspace) = {
+        let h = shared.lock().expect("host lock");
+        let (plan, t) = h.candidate(id)?;
+        (plan, t, h.ws.root.clone())
+    };
+    let exe = resolve(&plan.gate[0], &workspace)?;
+    let tested = git::test_commit(
+        &plan.snapshot,
+        &plan.base,
+        &plan.commit,
+        &plan.scope,
+        |checkout| run(shared, &plan, &exe, checkout),
+    );
+    let mut h = shared.lock().expect("host lock");
+    let now = h.db.task(id)?;
+    if now.state != State::Submitted || now.sha != t.sha {
+        return Ok(());
+    }
+    match tested {
+        Ok(_) => {
+            h.db.event(id, "tests.passed", &plan.commit)?;
+            h.plan_reviews(&t)
+        }
+        Err(e) => match e.downcast_ref::<TestsFailed>() {
+            Some(failed) => h.reject(&t, Rejection::Tests, &failed.0),
+            None => Err(e),
+        },
+    }
+}
+
 fn run(
     shared: &Arc<Mutex<Host>>,
     plan: &MergePlan,
@@ -229,7 +274,7 @@ fn wait_for_gate(
                 let tail = if status.success() {
                     String::new()
                 } else {
-                    gate.process.tail()
+                    gate.process.output()
                 };
                 if !h.closing && h.db.task(task)?.state == State::Submitted {
                     h.db.event(
@@ -238,13 +283,14 @@ fn wait_for_gate(
                         &json!({"code":status.exit_code()}).to_string(),
                     )?;
                 }
-                ensure!(
-                    status.success(),
-                    "test gate {:?} failed ({}): {}",
-                    program,
-                    status.exit_code(),
-                    tail
-                );
+                if !status.success() {
+                    return Err(TestsFailed(format!(
+                        "test gate {:?} failed ({}): {tail}",
+                        program,
+                        status.exit_code()
+                    ))
+                    .into());
+                }
                 break;
             }
             ensure!(gate.process.since.elapsed() < limit, "test gate timed out");
@@ -308,6 +354,11 @@ pub(super) fn publish(
                 !h.closing && h.candidate(plan.task)?.0 == *plan,
                 "reviewed plan changed before publication"
             );
+            // A verdict can arrive while the tests run.
+            let t = h.db.task(plan.task)?;
+            if let Some(why) = h.qa_refusal(&t)? {
+                bail!("QA has not passed this commit: {why}");
+            }
             h.db.change(
                 plan.task,
                 &[State::Submitted],

@@ -156,6 +156,9 @@ impl Team {
         {
             *route = json!({"model":"scripted"});
         }
+        // Most tests look at one agent. The review flow has its own test.
+        cfg["autostart"] = "off".into();
+        cfg["repos"]["alpha"]["qa"] = "off".into();
         configure(&mut cfg);
         let settings = Box::new(serde_json::from_value(cfg).unwrap());
         call(&team.ws, Request::Apply { settings }).unwrap();
@@ -529,6 +532,75 @@ fn planners_and_qa_do_not_change_files() {
     assert!(tasks
         .iter()
         .any(|t| t["parent"] == master && t["agent"] == "alpha-dev"));
+}
+
+#[test]
+#[ignore = "needs the GitHub Copilot CLI"]
+fn qa_rejects_a_bug_and_the_developer_corrects_it_before_the_merge() {
+    let team = Team::new(
+        |cfg| {
+            cfg["autostart"] = "qa_and_fixes".into();
+            cfg["repos"]["alpha"]["qa"] = "before_merge".into();
+        },
+        Box::new(|used, text| {
+            let verdict = |outcome: &str| {
+                Step::Use(
+                    "qa_verdict",
+                    json!({"outcome":outcome,"evidence":"`cat demo.txt`: expected good, got the text above"}),
+                )
+            };
+            let last = text
+                .rfind("\"role\":\"tool\"")
+                .map_or("", |i| &text[i.saturating_sub(300)..]);
+            match used {
+                _ if last.contains("submitted\\\"") || last.contains("\\\"done\\\"") => {
+                    Step::Say("Finished.")
+                }
+                // A pass without a test is refused, so the scripted reviewer must look first.
+                0 if text.contains("You are alpha-qa") => verdict("pass"),
+                1 if text.contains("You are alpha-qa") => {
+                    assert!(last.contains("run at least one test"), "{last}");
+                    shell("cat demo.txt")
+                }
+                2 if text.contains("You are alpha-qa") => {
+                    verdict(if last.contains("bug") { "fail" } else { "pass" })
+                }
+                0 if text.contains("Correct task") => shell(
+                    "grep -q bug demo.txt && echo good > demo.txt && git commit -qam 'Correct it'",
+                ),
+                0 => shell("echo bug > demo.txt && git add . && git commit -qm 'Build it'"),
+                _ => Step::Use("task_submit", json!({})),
+            }
+        }),
+    );
+    let first = team.start(&["add", "alpha-dev", "Build it", "--scope", "demo.txt"]);
+    let ready = team.until("a corrected change", || {
+        let board = call(&team.ws, Request::Status).unwrap();
+        let tasks = board["tasks"].as_array()?;
+        tasks
+            .iter()
+            .find(|t| t["stage"] == "ready to merge")
+            .cloned()
+    });
+    assert_eq!(ready["link"], json!({"relation":"corrects","task":first}));
+    assert_eq!(
+        git::git(&team.ws.root.join("alpha"), &["ls-files"]).unwrap(),
+        "README.md"
+    );
+    let (id, sha) = (ready["id"].to_string(), ready["sha"].as_str().unwrap());
+    let receipt = team.ok(&["review", &id])["review"].clone();
+    team.ok(&[
+        "merge",
+        &id,
+        "--commit",
+        sha,
+        "--review",
+        receipt.as_str().unwrap(),
+    ]);
+    assert_eq!(
+        fs::read(team.ws.root.join("alpha/demo.txt")).unwrap(),
+        b"good\n"
+    );
 }
 
 #[test]

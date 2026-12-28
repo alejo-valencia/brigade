@@ -128,6 +128,10 @@ impl Host {
             }
             "postToolUse" if active => {
                 self.attention.remove(&id);
+                if let Some(command) = &call.command {
+                    let result = call.result.as_deref().unwrap_or_default();
+                    self.db.record_command(id, command, result)?;
+                }
                 let noticed = self.noticed.get(&id).copied().unwrap_or_default();
                 let Some((last, count, from)) = self.db.unread(&t.agent, noticed)? else {
                     return Ok(json!({}));

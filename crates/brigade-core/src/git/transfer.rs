@@ -1,4 +1,6 @@
-use super::{base_command, bytes, capture, check_scope, clean, command, git, run_git};
+use super::{
+    base_command, bytes, capture, check_scope, clean, command, git, run_git, run_git_status,
+};
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -236,6 +238,10 @@ pub fn check_supported(repo: &Path, branch: &str) -> Result<()> {
     target_stamp(repo, branch)?;
     check_materializable(repo)
 }
+/// A fingerprint of the target settings that must not change until a merge.
+pub fn settings_stamp(repo: &Path, branch: &str) -> Result<String> {
+    target_stamp(repo, branch)
+}
 pub fn verify_target(repo: &Path, branch: &str, expected: &str) -> Result<()> {
     ensure!(target_stamp(repo,branch)?==expected,"target Git settings, path, branch or local attributes changed since this task started; inspect and re-plan");
     Ok(())
@@ -294,22 +300,7 @@ pub fn prepare_task(
     export(repo, base, None, seed.as_file())?;
     import_pack(dest, seed.reopen()?)?;
     seed.persist_noclobber(store.join("base.pack"))?;
-    git(dest, &["config", "--local", "user.name", "Brigade worker"])?;
-    git(
-        dest,
-        &["config", "--local", "user.email", "brigade@localhost"],
-    )?;
-    git(
-        dest,
-        &[
-            "checkout",
-            "--quiet",
-            "-b",
-            &format!("brigade/t-{task}"),
-            base,
-        ],
-    )?;
-    check_materializable(dest)?;
+    worker_checkout(dest, task, base)?;
     Ok(stamp)
 }
 
@@ -624,15 +615,39 @@ fn tracked_files(repo: &Path, sha: &str, checkout: &Path) -> Result<Vec<(PathBuf
         .collect()
 }
 
-/// Check that a worker still has the exact files of `sha`, using a trusted repository as the
-/// reference. No Git process reads the worker checkout, whose configuration is not trusted.
-pub fn verify_unchanged(source: &Path, sha: &str, checkout: &Path) -> Result<()> {
-    let lease = GateCheckout::temporary()?;
-    let clean = lease.path();
-    init(clean, sha, false)?;
+/// Where the files that QA tested come from. Both are repositories that agents cannot change.
+pub enum Tested<'a> {
+    Published(&'a Path),
+    Submitted(Change<'a>),
+}
+/// One submitted change: its snapshot folder, the commit it started from, and its result.
+#[derive(Clone, Copy)]
+pub struct Change<'a> {
+    pub store: &'a Path,
+    pub base: &'a str,
+    pub sha: &'a str,
+    pub scope: &'a str,
+}
+/// Create a checkout of one commit from a trusted repository.
+fn materialize(source: &Path, sha: &str, dest: &Path) -> Result<()> {
+    init(dest, sha, false)?;
     let full = tempfile::tempfile()?;
     export(source, sha, None, &full)?;
-    import_pack(clean, full)?;
+    import_pack(dest, full)?;
+    Ok(())
+}
+/// Check that a worker still has the exact files of `sha`. No Git process reads the worker
+/// checkout, whose configuration is not trusted.
+pub fn verify_unchanged(source: Tested<'_>, sha: &str, checkout: &Path) -> Result<()> {
+    let lease = GateCheckout::temporary()?;
+    let clean = lease.path();
+    match source {
+        Tested::Published(repo) => materialize(repo, sha, clean)?,
+        Tested::Submitted(c) => {
+            let scratch = Scratch::submitted(c.store, c.base, c.sha, c.scope)?;
+            materialize(&scratch.repo, sha, clean)?;
+        }
+    }
     git(clean, &["checkout", "--quiet", "--detach", sha])?;
     check_materializable(clean)?;
     for (path, expected) in tracked_files(clean, sha, clean)? {
@@ -642,6 +657,189 @@ pub fn verify_unchanged(source: &Path, sha: &str, checkout: &Path) -> Result<()>
         );
     }
     Ok(())
+}
+
+fn worker_checkout(dest: &Path, task: i64, sha: &str) -> Result<()> {
+    git(dest, &["config", "--local", "user.name", "Brigade worker"])?;
+    git(
+        dest,
+        &["config", "--local", "user.email", "brigade@localhost"],
+    )?;
+    let branch = format!("brigade/t-{task}");
+    git(dest, &["checkout", "--quiet", "-b", &branch, sha])?;
+    check_materializable(dest)
+}
+/// Give QA the submitted commit before it is merged.
+pub fn prepare_review(change: Change<'_>, dest: &Path, task: i64) -> Result<()> {
+    let scratch = Scratch::submitted(change.store, change.base, change.sha, change.scope)?;
+    materialize(&scratch.repo, change.sha, dest)?;
+    worker_checkout(dest, task, change.sha)
+}
+/// Let a developer continue from a rejected commit. The next submission still starts at the
+/// original base, so its scope and tests cover the whole change.
+pub fn prepare_correction(
+    previous: Change<'_>,
+    dest: &Path,
+    store: &Path,
+    task: i64,
+) -> Result<()> {
+    prepare_review(previous, dest, task)?;
+    fs::create_dir(store).context("create a new object snapshot")?;
+    let mut base = regular_file(&previous.store.join("base.pack"))?;
+    let mut copy = tempfile::NamedTempFile::new_in(store)?;
+    io::copy(&mut base, copy.as_file_mut())?;
+    copy.persist_noclobber(store.join("base.pack"))?;
+    Ok(())
+}
+
+/// Make the commits of a conflicting change available in a checkout of the new target head.
+pub fn offer_previous(previous: Change<'_>, dest: &Path) -> Result<()> {
+    unpack(
+        dest,
+        regular_file(&previous.store.join("submitted.pack"))?,
+        Some(MAX_SUBMISSION),
+    )?;
+    git(dest, &["update-ref", "refs/brigade/previous", previous.sha])?;
+    Ok(())
+}
+
+/// A change that was replayed on a newer commit of its target branch.
+#[derive(Debug)]
+pub enum Moved {
+    Clean {
+        base: String,
+        sha: String,
+        stamp: String,
+        /// Both sides changed one of these files, so an earlier QA result may not apply.
+        shared: Vec<String>,
+    },
+    Conflict {
+        base: String,
+        files: Vec<String>,
+    },
+}
+fn changed_files(repo: &Path, from: &str, to: &str) -> Result<BTreeSet<String>> {
+    let names = bytes(
+        repo,
+        [
+            "diff",
+            "--no-ext-diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            from,
+            to,
+            "--",
+        ],
+    )?;
+    records(&names)
+        .map(|n| Ok(std::str::from_utf8(n).context("non-UTF-8 path")?.to_owned()))
+        .collect()
+}
+/// Apply `from..to` to the head of a target branch in a private repository, and save the result
+/// as a new submission in `store`. The target repository does not change.
+fn replay(
+    scratch: &Scratch,
+    target: &Path,
+    branch: &str,
+    (from, to): (&str, &str),
+    message: &str,
+    store: &Path,
+) -> Result<Moved> {
+    let stamp = target_stamp(target, branch)?;
+    let head = super::base(target, branch)?;
+    let seed = tempfile::tempfile()?;
+    export(target, &head, None, &seed)?;
+    import_pack(&scratch.repo, seed.try_clone()?)?;
+    let mut out = tempfile::tempfile()?;
+    let code = run_git_status(
+        command(&scratch.repo).args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            &format!("--merge-base={from}"),
+            &head,
+            to,
+        ]),
+        &out,
+        "replay a change on the target branch",
+        Some(1024 * 1024),
+        &[0, 1],
+    )?;
+    out.rewind()?;
+    let mut result = Vec::new();
+    out.read_to_end(&mut result)?;
+    let mut fields = records(&result).map(|f| String::from_utf8_lossy(f).into_owned());
+    let tree = fields.next().context("missing replayed tree")?;
+    if code == 1 {
+        return Ok(Moved::Conflict {
+            base: head,
+            files: fields.collect(),
+        });
+    }
+    ensure!(
+        tree != git(&scratch.repo, &["rev-parse", &format!("{head}^{{tree}}")])?,
+        "the target branch already contains this change"
+    );
+    let sha = git(
+        &scratch.repo,
+        &[
+            "-c",
+            "user.name=Brigade worker",
+            "-c",
+            "user.email=brigade@localhost",
+            "commit-tree",
+            &tree,
+            "-p",
+            &head,
+            "-m",
+            message,
+        ],
+    )?;
+    let ours = changed_files(&scratch.repo, from, to)?;
+    let theirs = changed_files(&scratch.repo, from, &head)?;
+    fs::create_dir_all(store.parent().context("missing snapshot parent")?)?;
+    fs::create_dir(store).context("create a new object snapshot")?;
+    let base = tempfile::NamedTempFile::new_in(store)?;
+    export(&scratch.repo, &head, None, base.as_file())?;
+    base.persist_noclobber(store.join("base.pack"))?;
+    let delta = tempfile::NamedTempFile::new_in(store)?;
+    export(&scratch.repo, &sha, Some(&head), delta.as_file())?;
+    delta.persist_noclobber(store.join("submitted.pack"))?;
+    Ok(Moved::Clean {
+        base: head,
+        sha,
+        stamp,
+        shared: ours.intersection(&theirs).cloned().collect(),
+    })
+}
+/// Move a submission to the current head of its target branch.
+pub fn restack(change: Change<'_>, target: &Path, branch: &str, store: &Path) -> Result<Moved> {
+    let scratch = Scratch::submitted(change.store, change.base, change.sha, change.scope)?;
+    let range = format!("{}..{}", change.base, change.sha);
+    // The replay is one commit. Keep every message, newest first.
+    let message = git(&scratch.repo, &["log", "--format=%B", &range])?;
+    let span = (change.base, change.sha);
+    replay(&scratch, target, branch, span, message.trim(), store)
+}
+/// Build a submission that takes a merged change back.
+pub fn revert(
+    target: &Path,
+    branch: &str,
+    (base, sha): (&str, &str),
+    message: &str,
+    store: &Path,
+) -> Result<Moved> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("objects.git");
+    init(&repo, sha, true)?;
+    let scratch = Scratch { _temp: temp, repo };
+    let seed = tempfile::tempfile()?;
+    export(target, sha, None, &seed)?;
+    import_pack(&scratch.repo, seed.try_clone()?)?;
+    replay(&scratch, target, branch, (sha, base), message, store)
 }
 
 /// Prepare the promotion pack and manifest before handing control to the gate.

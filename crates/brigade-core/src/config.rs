@@ -187,6 +187,29 @@ pub struct Repo {
     pub path: PathBuf,
     pub branch: String,
     pub gate: Vec<String>,
+    #[serde(default)]
+    pub qa: QaPolicy,
+}
+/// When independent QA judges a change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QaPolicy {
+    /// Every QA agent of the repository must pass the exact commit before it can merge.
+    #[default]
+    BeforeMerge,
+    /// QA is planned separately and `release-check` reads its verdicts.
+    AfterMerge,
+    Off,
+}
+/// Which ready tasks Brigade starts by itself. The operator always approves merges.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Autostart {
+    #[default]
+    Off,
+    /// Run the tests of each submission, then its QA, then corrections of rejected work.
+    QaAndFixes,
+    All,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -257,6 +280,8 @@ pub struct Settings {
     pub permissions: BTreeMap<String, Permissions>,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub autostart: Autostart,
     pub max_runs: usize,
     pub max_minutes: u32,
     pub doc_paths: Vec<PathBuf>,
@@ -306,6 +331,7 @@ fn scan(root: &Path, path: &Path, depth: usize, repos: &mut BTreeMap<String, Rep
                 },
                 branch,
                 gate: vec![],
+                qa: QaPolicy::default(),
             },
         );
         return Ok(());
@@ -407,6 +433,7 @@ impl Settings {
                 goal_aic: Some(500.0),
                 day_aic: Some(2000.0),
             },
+            autostart: Autostart::QaAndFixes,
             max_runs: 4,
             max_minutes: 30,
             doc_paths,

@@ -56,9 +56,51 @@ A task scope is a repository-relative file or directory, **not a glob**.
 `.` means the repository except for protected paths. `.git`, `.brigade`,
 `.github`, `.claude`, `.gitmodules`, and `.gitattributes` are protected.
 The merge check examines both names of a rename and every commit in the
-linear task history. A moved target branch, a dirty target checkout, an empty
+linear task history. A missing QA pass, a dirty target checkout, an empty
 change, or a failed gate prevents a merge. Kept worktrees and branches
 remain available for inspection; Brigade never force-cleans agent work.
+
+## How a change reaches your branch
+
+```text
+developer submits -> your test command -> QA on that exact commit -> your approval -> merge
+                          | fails            | fails
+                          +---- correction by the same developer ----+
+```
+
+1. **Tests.** Brigade runs the repository's test command on the submitted commit,
+   in a clean copy. Failed tests go back to the developer and cost no QA credits.
+2. **QA.** Every QA agent of the repository gets a task for that commit. Its
+   checkout is the submitted commit, before any merge. QA records `pass`, `fail`
+   or `blocked` with evidence. Brigade refuses a pass if QA changed a tracked
+   file or ran no command, and it keeps a record of the commands that QA ran.
+3. **Correction.** A `fail` creates a correction task for the same developer. It
+   continues from the rejected commit and contains the evidence. After two
+   corrections Brigade stops and asks you.
+4. **Your approval.** `brigade status` lists what needs you. A merge is not
+   possible before every QA agent passed that commit.
+
+If another change merges first, Brigade replays the submission on the new
+branch head and tests it again. An earlier QA pass stays valid only if the two
+changes touched different files. A conflict becomes a correction task, so the
+developer keeps both changes.
+
+| Setting | Values |
+| --- | --- |
+| `repos.<name>.qa` | `before_merge` (default), `after_merge` (see [release readiness](#release-readiness)), `off` |
+| `autostart` | `qa_and_fixes` (default in new workspaces): Brigade runs tests, QA and corrections. `all`: it also starts every other task that is ready. `off`: you start each task |
+
+```sh
+brigade add web-dev "Show the new field" --scope src --after 12   # wait for task 12
+brigade retest 14     # ask QA again, for example after you corrected a test tool
+brigade undo 14       # build a change that takes a merged task back
+brigade update 14     # replay a submission on the branch head yourself
+brigade pause         # stop automatic work; `brigade resume` continues it
+```
+
+A task that waits for others starts only after they are merged or finished with
+a QA pass. If that work is canceled, the waiting task is canceled too.
+`undo` needs the same tests, QA and approval as every other change.
 
 ## Review and merge
 
@@ -77,9 +119,9 @@ remain available for inspection; Brigade never force-cleans agent work.
 
 The most recent review is valid for one gate attempt in this host session.
 After a failed gate or a host restart, review again. Changing the gate
-invalidates the old review even if you change it back. Moving the target
-branch or changing the target's Git settings or `info/attributes` after task
-start requires a new task; do not delete the old worker's files. A successful
+invalidates the old review even if you change it back. Changing the target's
+Git settings or `info/attributes` after task start requires a new task; do not
+delete the old worker's files. A successful
 cancel is final. After the task enters `publishing`, it is too late to cancel;
 Brigade reports that rather than acknowledging a cancel it cannot honor.
 If a different branch is checked out when the gate finishes, switch back to
@@ -272,9 +314,10 @@ problem with its solution and uses no credits.
 
 ## Release readiness
 
-A local merge is not a release. For a published handoff, independent QA calls
-`qa_verdict` with the source developer task, its full merged commit, `pass`,
-`fail`, or `blocked`, and concrete test evidence. Its checkout base and
+A local merge is not a release. QA calls `qa_verdict` with `pass`, `fail`, or
+`blocked`, and concrete test evidence. A verdict from before the merge counts,
+because a merge keeps the commit. With `qa: after_merge`, name the merged
+developer task and its full commit in the verdict. The checkout and
 repository must match, and Brigade compares the checked-out files with the
 commit: a QA agent that changed a tracked file must restore it and test again. The QA agent still submits its task normally. Messages,
 model feedback and `done` alone do not authorize release.

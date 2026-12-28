@@ -313,6 +313,11 @@ impl Session {
         self.writer.flush()?;
         Ok(())
     }
+    /// Everything on the screen, for the reason of a failed test.
+    pub fn output(&self) -> String {
+        let text = self.screen.lock().expect("screen lock").screen().contents();
+        text.trim().to_owned()
+    }
     pub fn tail(&self) -> String {
         let s = self.screen.lock().expect("screen lock").screen().contents();
         s.lines()

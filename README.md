@@ -47,7 +47,7 @@ For cost-aware model selection, supply an approved catalog with `brigade init --
 
 **3. Give your team a goal.** Press <kbd>a</kbd> to ask the Master Agent for a plan. Select a queued task and press <kbd>s</kbd> to start it. Press <kbd>Enter</kbd> to step into a live worker, or <kbd>Ctrl</kbd> + <kbd>]</kbd> to detach. Setup uses no model credits; live sessions use your provider account.
 
-Set the test command with `brigade config gate <repo> -- <command>`. When a worker submits a change, run `brigade review <id> --diff` to inspect the patch, commit SHA, and test command. Approve them with `brigade merge <id> --commit <sha> --review <review-id>`. Changing the test command requires a fresh review. Brigade merges locally and never pushes.
+**4. Approve what is ready.** Set the test command of each repository with `brigade config gate <repo> -- <command>`. Brigade then tests every submission, gives it to QA before the merge, and returns rejected work to the developer. `brigade status` lists what needs you. Read a change with `brigade review <id> --diff` and approve it with `brigade merge <id> --commit <sha> --review <review-id>`. Brigade merges locally and never pushes. See [how a change reaches your branch](docs/workspace.md#how-a-change-reaches-your-branch).
 
 [Workspace guide](docs/workspace.md) · [Architecture and trust limits](docs/architecture.md) · [Brand portrait](docs/assets/brigade-portrait.svg)
 

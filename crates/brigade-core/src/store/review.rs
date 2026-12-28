@@ -17,6 +17,17 @@ pub enum Feedback {
     Ignore,
 }
 
+/// One reviewer's result for a submission.
+#[derive(Clone, Debug, Serialize)]
+pub struct Review {
+    pub agent: String,
+    pub task: i64,
+    pub outcome: QaOutcome,
+    pub evidence: String,
+    pub commit: String,
+    pub finished: bool,
+}
+
 impl Store {
     /// `reviewed` means that QA judges this agent's work, so a merge alone proves nothing.
     pub fn model_history(
@@ -35,6 +46,8 @@ impl Store {
                    JOIN events e ON e.task=v.qa AND e.kind='qa.verdict'
                    WHERE v.source=t.id AND v.outcome!='blocked' ORDER BY e.id DESC LIMIT 1),
                 CASE WHEN t.state='merged' AND NOT ?5 THEN 1
+                WHEN t.state='rejected' THEN (SELECT CASE WHEN json_extract(e.detail,'$.why')!='conflict' THEN 0 END
+                   FROM events e WHERE e.task=t.id AND e.kind='rejected' ORDER BY e.id DESC LIMIT 1)
                 WHEN t.state IN ('submitted','canceled') AND
                   (SELECT json_extract(e.detail,'$.code') FROM events e WHERE e.task=t.id
                    AND e.kind='gate.exit' ORDER BY e.id DESC LIMIT 1) != 0 THEN 0
@@ -77,7 +90,7 @@ impl Store {
         let tx = self.0.transaction()?;
         let eligible: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs r JOIN tasks t ON t.id=r.task
-          WHERE r.task=? AND r.ended IS NOT NULL AND t.state IN ('merged','done','failed','canceled')
+          WHERE r.task=? AND r.ended IS NOT NULL AND t.state IN ('merged','rejected','done','failed','canceled')
           AND json_extract(r.route,'$.model')!='auto')",
             [id],
             |r| r.get(0),
@@ -141,16 +154,75 @@ impl Store {
     /// The developer task that a verdict may judge: the exact commit in this QA checkout.
     pub fn verdict_target(&self, qa: &Task, source: i64, sha: &str) -> Result<Task> {
         let dev = self.task(source)?;
+        // A submission can move to a newer base while QA tests it.
+        let known = dev.sha.as_deref() == Some(sha)
+            || self.0.query_row(
+                "SELECT EXISTS(SELECT 1 FROM moves WHERE task=? AND old_sha=?)",
+                params![source, sha],
+                |r| r.get(0),
+            )?;
         ensure!(
-            dev.state == State::Merged
-                && dev.repo.is_some()
+            matches!(
+                dev.state,
+                State::Submitted | State::Rejected | State::Publishing | State::Merged
+            ) && dev.repo.is_some()
                 && dev.repo == qa.repo
                 && dev.agent != qa.agent
-                && dev.sha.as_deref() == Some(sha)
+                && known
                 && qa.base.as_deref() == Some(sha),
-            "QA verdict must match a merged task in this repository and the QA checkout base"
+            "QA verdict must match a submitted or merged task in this repository and the commit in the QA checkout"
         );
         Ok(dev)
+    }
+    /// The most recent result of each required reviewer for a submission.
+    pub fn reviews(&self, dev: &Task, required: &BTreeSet<&str>) -> Result<Vec<Review>> {
+        let valid = self.judged(dev)?;
+        // The audit sequence gives the order of assessment. Task IDs only give the order of planning.
+        let mut stmt = self.0.prepare(
+            "SELECT t.agent,t.id,t.state,v.outcome,v.evidence,v.sha FROM qa_verdicts v
+            JOIN tasks t ON t.id=v.qa JOIN events e ON e.task=v.qa AND e.kind='qa.verdict'
+            WHERE v.source=? ORDER BY e.id DESC",
+        )?;
+        let rows = stmt.query_map([dev.id], |r| {
+            Ok(Review {
+                agent: r.get(0)?,
+                task: r.get(1)?,
+                finished: r.get::<_, String>(2)? == "done",
+                outcome: QaOutcome::parse(&r.get::<_, String>(3)?).unwrap_or(QaOutcome::Blocked),
+                evidence: r.get(4)?,
+                commit: r.get(5)?,
+            })
+        })?;
+        let mut latest = BTreeMap::new();
+        for review in rows {
+            let review = review?;
+            if required.contains(review.agent.as_str()) && valid.contains(&review.commit) {
+                latest.entry(review.agent.clone()).or_insert(review);
+            }
+        }
+        Ok(latest.into_values().collect())
+    }
+    /// Succeeds only if every required reviewer finished with a pass.
+    pub fn approval(&self, dev: &Task, required: &BTreeSet<&str>) -> Result<Vec<Review>> {
+        let reviews = self.reviews(dev, required)?;
+        for &agent in required {
+            let review = reviews
+                .iter()
+                .find(|r| r.agent == agent)
+                .with_context(|| format!("missing QA verdict from {agent} for task {}", dev.id))?;
+            ensure!(
+                review.outcome == QaOutcome::Pass,
+                "QA {agent} task {} has verdict {}",
+                review.task,
+                review.outcome.name()
+            );
+            ensure!(
+                review.finished,
+                "QA {agent} task {} has not finished",
+                review.task
+            );
+        }
+        Ok(reviews)
     }
     pub fn release_evidence(
         &self,
@@ -172,38 +244,9 @@ impl Store {
             )
             .optional()?
             .context("not a Brigade-published commit for this repository")?;
-        // The audit sequence gives the order of assessment. Task IDs only give the order of planning.
-        let mut stmt = self.0.prepare(
-            "SELECT t.agent,t.id,t.state,v.outcome,v.evidence FROM qa_verdicts v
-            JOIN tasks t ON t.id=v.qa JOIN events e ON e.task=v.qa AND e.kind='qa.verdict'
-            WHERE v.source=? AND v.repo=? AND v.sha=? ORDER BY e.id DESC",
-        )?;
-        let mut latest = BTreeMap::new();
-        for row in stmt.query_map(params![source, repo, sha], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })? {
-            let (agent, id, state, outcome, evidence) = row?;
-            latest
-                .entry(agent)
-                .or_insert((id, state, outcome, evidence));
-        }
-        let mut approvals = Vec::new();
-        for &agent in required {
-            let (id, state, outcome, evidence) = latest
-                .get(agent)
-                .with_context(|| format!("missing QA verdict from {agent} for {sha}"))?;
-            ensure!(
-                state == "done" && outcome == "pass",
-                "QA {agent} task {id} is {state} with verdict {outcome}; release denied"
-            );
-            approvals.push(json!({"agent":agent,"task":id,"outcome":outcome,"evidence":evidence}));
-        }
-        Ok(json!({"repo":repo,"commit":sha,"source_task":source,"qa":approvals,"ready":true}))
+        let reviews = self
+            .approval(&self.task(source)?, required)
+            .context("release denied")?;
+        Ok(json!({"repo":repo,"commit":sha,"source_task":source,"qa":reviews,"ready":true}))
     }
 }

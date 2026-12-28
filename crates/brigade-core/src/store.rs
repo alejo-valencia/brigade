@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{fs, path::Path, time::Duration};
 
+mod plan;
 mod review;
 mod usage;
-pub use review::Feedback;
+pub use plan::{Link, Rejection, Relation, Wait, CORRECTIONS};
+pub use review::{Feedback, Review};
 pub use usage::Usage;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +47,8 @@ pub enum State {
     Submitted,
     Publishing,
     Merged,
+    /// QA, the tests or a conflict stopped this submission. A correction can follow.
+    Rejected,
     Done,
     Canceled,
     Failed,
@@ -58,6 +62,7 @@ impl State {
             Self::Submitted => "submitted",
             Self::Publishing => "publishing",
             Self::Merged => "merged",
+            Self::Rejected => "rejected",
             Self::Done => "done",
             Self::Canceled => "canceled",
             Self::Failed => "failed",
@@ -79,6 +84,19 @@ pub struct Task {
     pub sha: Option<String>,
 }
 
+/// A task to queue for one agent.
+pub struct NewTask<'a> {
+    pub parent: Option<i64>,
+    pub agent: &'a str,
+    pub member: &'a Agent,
+    pub title: &'a str,
+    pub scope: &'a str,
+    pub profile: Profile,
+    pub link: Option<Link>,
+    /// Tasks that must have a result before this one can start.
+    pub after: &'a [i64],
+}
+
 /// A task as the board shows it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Card {
@@ -89,6 +107,15 @@ pub struct Card {
     pub verdict: Option<QaOutcome>,
     /// AI credits that this run used.
     pub aic: Option<f64>,
+    pub link: Option<Link>,
+    #[serde(default)]
+    pub after: Vec<i64>,
+    /// Where this task is in its flow, in words for the operator.
+    #[serde(default)]
+    pub stage: Option<String>,
+    /// What the operator must do now, if anything.
+    #[serde(default)]
+    pub needs_you: Option<String>,
 }
 
 const TASK: &str =
@@ -130,6 +157,16 @@ impl Store {
         CREATE TABLE IF NOT EXISTS run_usage(task INTEGER PRIMARY KEY REFERENCES tasks(id),
           nano_aiu INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL, cached INTEGER NOT NULL,
           context_tokens INTEGER NOT NULL, context_size INTEGER NOT NULL, version TEXT);
+        CREATE TABLE IF NOT EXISTS task_deps(task INTEGER NOT NULL REFERENCES tasks(id),
+          needs INTEGER NOT NULL REFERENCES tasks(id), PRIMARY KEY(task,needs));
+        CREATE TABLE IF NOT EXISTS task_links(task INTEGER PRIMARY KEY REFERENCES tasks(id),
+          relation TEXT NOT NULL, target INTEGER NOT NULL REFERENCES tasks(id));
+        CREATE INDEX IF NOT EXISTS task_links_target ON task_links(target,relation);
+        CREATE TABLE IF NOT EXISTS moves(id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks(id),
+          old_base TEXT NOT NULL, old_sha TEXT NOT NULL, new_sha TEXT NOT NULL, shared INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS run_commands(id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks(id),
+          command TEXT NOT NULL, result TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS run_commands_task ON run_commands(task);
         CREATE TABLE IF NOT EXISTS inbox_marks(agent TEXT PRIMARY KEY, seen INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS qa_verdicts(qa INTEGER PRIMARY KEY REFERENCES tasks(id),
           source INTEGER NOT NULL REFERENCES tasks(id), repo TEXT NOT NULL, sha TEXT NOT NULL,
@@ -149,25 +186,18 @@ impl Store {
         CREATE VIRTUAL TABLE IF NOT EXISTS knowledge USING fts5(path UNINDEXED,body);")?;
         Ok(Self(conn))
     }
-    pub fn create(
-        &mut self,
-        parent: Option<i64>,
-        id: &str,
-        a: &Agent,
-        title: &str,
-        scope: &str,
-        profile: &Profile,
-    ) -> Result<i64> {
+    pub fn create(&mut self, new: NewTask<'_>) -> Result<i64> {
         ensure!(
-            !title.trim().is_empty() && title.len() <= 8192,
+            !new.title.trim().is_empty() && new.title.len() <= 8192,
             "task brief must be 1 to 8192 bytes"
         );
-        ensure!(valid_scope(scope),"scope must be a repository-relative file/directory or '.'; protected paths are not allowed");
+        ensure!(valid_scope(new.scope),"scope must be a repository-relative file/directory or '.'; protected paths are not allowed");
         let tx = self.0.transaction()?;
         tx.execute("INSERT INTO tasks(parent,agent,team,repo,title,scope,profile,state) VALUES(?,?,?,?,?,?,?,'queued')",
-            params![parent,id,a.team,a.repo,title,scope,serde_json::to_string(profile)?])?;
+            params![new.parent,new.agent,new.member.team,new.member.repo,new.title,new.scope,serde_json::to_string(&new.profile)?])?;
         let task = tx.last_insert_rowid();
-        audit(&tx, task, "queued", id)?;
+        Self::attach(&tx, task, new.link, new.after)?;
+        audit(&tx, task, "queued", new.agent)?;
         tx.commit()?;
         Ok(task)
     }
@@ -188,6 +218,14 @@ impl Store {
         let rows = stmt.query_map([], read_task)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+    /// Queued and submitted tasks, oldest first.
+    pub fn open_tasks(&self) -> Result<Vec<Task>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {TASK} FROM tasks t WHERE t.state IN ('queued','submitted') ORDER BY t.id"
+        ))?;
+        let rows = stmt.query_map([], read_task)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
     /// Tasks with the facts an operator needs to judge them, newest first.
     pub fn cards(&self) -> Result<Vec<Card>> {
         let mut stmt = self.0.prepare(&format!(
@@ -204,9 +242,18 @@ impl Store {
                     .as_deref()
                     .and_then(QaOutcome::parse),
                 aic: row.get(13)?,
+                link: None,
+                after: Vec::new(),
+                stage: None,
+                needs_you: None,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut cards: Vec<Card> = rows.collect::<rusqlite::Result<_>>()?;
+        for card in &mut cards {
+            card.link = self.link(card.task.id)?;
+            card.after = self.needs(card.task.id)?;
+        }
+        Ok(cards)
     }
     pub fn start(
         &mut self,

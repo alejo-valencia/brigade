@@ -17,7 +17,8 @@ pub struct Usage {
     pub version: Option<String>,
 }
 
-const GOAL: &str = "WITH RECURSIVE up(id,parent) AS (SELECT id,parent FROM tasks WHERE id=?1
+pub(super) const GOAL: &str =
+    "WITH RECURSIVE up(id,parent) AS (SELECT id,parent FROM tasks WHERE id=?1
       UNION ALL SELECT t.id,t.parent FROM tasks t JOIN up ON t.id=up.parent),
     goal(id) AS (SELECT id FROM up WHERE parent IS NULL
       UNION ALL SELECT t.id FROM tasks t JOIN goal ON t.parent=goal.id)";

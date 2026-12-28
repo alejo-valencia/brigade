@@ -10,8 +10,9 @@ use std::{
 
 mod transfer;
 pub use transfer::{
-    accept_submission, check_supported, export_submission, prepare_task, test_commit,
-    verify_snapshot, verify_target, verify_unchanged, GateCheckout, Promotion,
+    accept_submission, check_supported, export_submission, offer_previous, prepare_correction,
+    prepare_review, prepare_task, restack, revert, settings_stamp, test_commit, verify_snapshot,
+    verify_target, verify_unchanged, Change, GateCheckout, Moved, Promotion, Tested,
 };
 
 pub const NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
@@ -80,6 +81,16 @@ fn command(dir: &Path) -> Command {
 }
 
 fn run_git(cmd: &mut Command, out: &File, operation: &str, limit: Option<u64>) -> Result<()> {
+    run_git_status(cmd, out, operation, limit, &[0]).map(|_| ())
+}
+/// Some Git commands report an expected result, such as a conflict, with an exit code.
+fn run_git_status(
+    cmd: &mut Command,
+    out: &File,
+    operation: &str,
+    limit: Option<u64>,
+    expected: &[i32],
+) -> Result<i32> {
     let hooks = tempfile::tempdir()?;
     let mut err = tempfile::tempfile()?;
     let mut child = cmd
@@ -113,7 +124,8 @@ fn run_git(cmd: &mut Command, out: &File, operation: &str, limit: Option<u64>) -
             "{operation}: output exceeds {max} bytes"
         );
     }
-    if !status.success() {
+    let code = status.code().unwrap_or(-1);
+    if !expected.contains(&code) {
         err.rewind()?;
         let mut msg = Vec::new();
         err.take(8192).read_to_end(&mut msg)?;
@@ -122,7 +134,7 @@ fn run_git(cmd: &mut Command, out: &File, operation: &str, limit: Option<u64>) -
             String::from_utf8_lossy(&msg).trim()
         )
     }
-    Ok(())
+    Ok(code)
 }
 
 fn capture(cmd: &mut Command, operation: &str, limit: u64) -> Result<Vec<u8>> {

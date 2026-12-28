@@ -70,6 +70,16 @@ pub fn print_status(v: Value) -> Result<()> {
             println!("{}", row(t));
         }
     }
+    let waiting = b
+        .tasks
+        .iter()
+        .filter_map(|c| Some((c, c.needs_you.as_ref()?)));
+    for (i, (card, need)) in waiting.enumerate() {
+        if i == 0 {
+            println!("\nNEEDS YOU");
+        }
+        println!("{:<5} {}", card.task.id, clean(need));
+    }
     Ok(())
 }
 pub fn resolve_live(ws: &Workspace, agent: &str) -> Result<i64> {
@@ -309,7 +319,8 @@ pub fn board(ws: &Workspace) -> Result<()> {
                 board.tasks.get(pos).map(|c|{
                     let t=&c.task;
                     let preview=board.live.get(&t.id).and_then(|v|v["preview"].as_str()).unwrap_or("");
-                    format!("Scope: {}   Profile: {:?}   Commit: {}\n{}",t.scope,t.profile,t.sha.as_deref().unwrap_or("-"),clean(preview))
+                    let next=c.needs_you.as_deref().map(|n|format!("Needs you: {n}")).or(c.stage.clone()).unwrap_or_default();
+                    format!("Scope: {}   Commit: {}   Credits: {:.1}   {}\n{}",t.scope,t.sha.as_deref().unwrap_or("-"),c.aic.unwrap_or_default(),clean(&next),clean(preview))
                 }).unwrap_or_default()
             }else{clean(&notice)};
             f.render_widget(Paragraph::new(detail).wrap(Wrap{trim:false}),a[2]);

@@ -1,5 +1,5 @@
 use crate::{
-    host::{dispatch, Host},
+    host::{dispatch, work, Host},
     ipc::{self, Envelope, Reply},
 };
 use anyhow::{Context, Result};
@@ -89,6 +89,10 @@ pub fn serve(ws: Workspace) -> Result<()> {
             h.tick()?;
             if h.finished() {
                 break;
+            }
+            for job in h.jobs()? {
+                let shared = host.clone();
+                thread::spawn(move || work(&shared, job));
             }
             next_tick = Instant::now() + Duration::from_millis(100);
         }

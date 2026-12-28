@@ -55,19 +55,27 @@ Harnesses and project test tools are separate programs.
    and compares retained files with the tested bytes. A mismatch stops
    publication. File collisions are checked before entering `publishing`,
    and the merge itself refuses to overwrite ignored operator files.
-   No push, force-merge,
-   automatic rebase or conflict resolution is performed.
-5. A QA agent records an immutable verdict for one developer task and commit.
+   No push or force-merge is performed. If the target branch moved, Brigade
+   replays the submission on the new head in a private repository
+   (`git merge-tree`), which gives a new commit that needs its own tests and
+   review. A conflict publishes nothing and returns to the developer.
+5. By default a merge needs a pass from every QA agent of the repository on the
+   exact commit, and Brigade checks this again when the last test run ends. A
+   pass stays valid for a replayed commit only if the two changes touched
+   different files. A QA agent records an immutable verdict for one developer task and commit.
    Before Brigade accepts it, it compares every tracked file in the QA checkout
    with that commit in a fresh copy, without running Git in the agent's
    checkout. `release-check` needs the most recent verdict of each QA agent
-   to be a pass for the current branch head.
+   to be a pass for the current branch head. The verdict is the judgment of a
+   model. Brigade proves which commit it judged and which commands ran, not that
+   the judgment is right.
 6. The SQLite transaction that marks a task merged also records `task.merged`
    and any matching planning tasks. The source-task/rule pair is unique.
    With no configured rule, a merge creates no follow-up task. Failed and
    canceled submissions do not trigger follow-up work.
-7. Cancellation revokes run access, interrupts the session, then stops its
-   processes of the run, including shells in other sessions. It does not undo previous
+7. Cancellation revokes run access, interrupts the session, then stops the
+   processes of the run, including shells in other sessions. It also cancels QA
+   of that work and queued tasks that need it. It does not undo previous
    filesystem writes. Failed, canceled, and submitted worktrees are retained.
 
 The daemon expects exclusive ownership of its workspace state. Do not change
@@ -147,7 +155,9 @@ The offline suite launches the real host and MCP bridge, creates two actual
 Git repositories, and runs agents in managed PTYs. It covers competing
 keyboard owners, canceled work during a running gate, failed tests, exact
 commit approval, protected file history, knowledge review and merge-triggered
-handoffs. It also checks that adaptive routing passes the selected model ID
+handoffs. A second set of offline agents runs the complete flow: a planted bug,
+failed tests, the correction limit, task order, parallel changes, a conflict,
+undo and blocked QA. It also checks that adaptive routing passes the selected model ID
 to the harness, learns from finished runs, and leaves over-budget tasks
 queued. Fixture executables run inside managed agent and gate terminals.
 

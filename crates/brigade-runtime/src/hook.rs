@@ -53,6 +53,14 @@ fn read(event: &str, d: &Value) -> HookCall {
         .then(|| text(&d["message"]))
         .flatten()
         .map(|m| m.chars().take(300).collect()),
+        command: (event == "postToolUse")
+            .then(|| text(&args["command"]))
+            .flatten()
+            .map(|c| c.chars().take(2000).collect()),
+        result: text(&d["toolResult"]["textResultForLlm"]).map(|r| {
+            let skip = r.chars().count().saturating_sub(2000);
+            r.chars().skip(skip).collect()
+        }),
         usage: (event == "status").then(|| Usage {
             nano_aiu: number(&d["ai_used"]["total_nano_aiu"]),
             input: number(&window["total_input_tokens"]),

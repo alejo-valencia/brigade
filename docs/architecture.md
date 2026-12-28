@@ -130,8 +130,9 @@ The offline suite launches the real host and MCP bridge, creates two actual
 Git repositories, and runs agents in managed PTYs. It covers competing
 keyboard owners, canceled work during a running gate, failed tests, exact
 commit approval, protected file history, knowledge review and merge-triggered
-handoffs. Two test functions are fixture executables: the parent tests launch
-them inside a gate or harness instead of running them directly.
+handoffs. It also checks that adaptive routing passes the selected model ID
+to the harness, learns from finished runs, and leaves over-budget tasks
+queued. Three fixture executables run inside managed agent or gate terminals.
 
 The [Rust workspace workflow](../.github/workflows/ci.yml) checks pull
 requests to `main`, pushes to `main`, and merge-queue candidates. It checks

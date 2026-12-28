@@ -1,4 +1,5 @@
 use crate::git;
+use crate::selection::Policy;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -159,7 +160,7 @@ pub enum Role {
     Developer,
     Qa,
 }
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
     Fast,
@@ -210,6 +211,8 @@ pub struct Settings {
     pub agents: BTreeMap<String, Agent>,
     /// Keys are driver names, then fast/balanced/deep. Values are harness-native.
     pub routing: BTreeMap<String, BTreeMap<String, Route>>,
+    #[serde(default)]
+    pub model_selection: BTreeMap<String, Policy>,
     #[serde(default)]
     pub harnesses: BTreeMap<String, Harness>,
     #[serde(default)]
@@ -321,11 +324,7 @@ impl Settings {
         let mut routing = BTreeMap::new();
         for name in ["demo", "copilot", "claude"] {
             let mut profiles = BTreeMap::new();
-            for (p, level, model) in [
-                ("fast", "low", "haiku"),
-                ("balanced", "medium", "sonnet"),
-                ("deep", "high", "opus"),
-            ] {
+            for (p, model) in [("fast", "haiku"), ("balanced", "sonnet"), ("deep", "opus")] {
                 profiles.insert(
                     p.into(),
                     Route {
@@ -337,7 +336,7 @@ impl Settings {
                             "auto"
                         })
                         .into(),
-                        effort: (name == "copilot").then(|| level.into()),
+                        effort: None,
                         context: (name == "copilot").then(|| {
                             if p == "deep" {
                                 "long_context".into()
@@ -366,6 +365,7 @@ impl Settings {
             repos,
             agents,
             routing,
+            model_selection: BTreeMap::new(),
             harnesses: BTreeMap::new(),
             on_merge: BTreeMap::new(),
             max_runs: 4,
@@ -384,6 +384,14 @@ impl Settings {
             .get(d)
             .and_then(|r| r.get(p))
             .with_context(|| format!("no route for {d}/{p}"))
+    }
+    pub fn effective_route(&self, driver: &Driver, profile: &Profile) -> Result<Route> {
+        let mut route = self.route(driver, profile)?.clone();
+        // Older workspaces specify effort even for Copilot's automatic selection.
+        if *driver == Driver::Copilot && route.model == "auto" {
+            route.effort = None;
+        }
+        Ok(route)
     }
     pub fn validate(&self, ws: &Workspace) -> Result<()> {
         ensure!(
@@ -438,6 +446,14 @@ impl Settings {
                     && !h.program.trim().is_empty(),
                 "invalid custom harness {name}"
             );
+        }
+        for (name, policy) in &self.model_selection {
+            ensure!(matches!(name.as_str(), "copilot" | "claude")
+                || self.harnesses.get(name).is_some_and(|h| h.args.iter().any(|a| a=="{model}")),
+                "model selection needs a native driver or a custom harness with a {{model}} argument: {name}");
+            policy
+                .validate()
+                .with_context(|| format!("model selection for {name}"))?;
         }
         for (id, a) in &self.agents {
             ensure!(label(id) && label(&a.team), "invalid agent/team name: {id}");

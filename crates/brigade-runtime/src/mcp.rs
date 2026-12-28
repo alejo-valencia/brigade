@@ -13,12 +13,15 @@ fn tools() -> Vec<Value> {
     let defs=[
         ("task_brief","Read the current task, effective route, scope and approved contacts.",json!({}),vec![]),
         ("task_submit","Submit the current commit for independent gates, or finish a planning/review task. Ends the run.",json!({}),vec![]),
+        ("qa_verdict","QA only: record an immutable verdict for the published developer task and full SHA checked out by this QA run. Call before task_submit. A chat message is not release evidence.",json!({
+            "source_task":{"type":"integer"},"commit":string(),"outcome":{"type":"string","enum":["pass","fail","blocked"]},"evidence":string()
+        }),vec!["source_task","commit","outcome","evidence"]),
         ("task_create","Planners only. Propose a queued task for a named contact; the operator controls dispatch.",json!({
-            "agent":string(),"title":string(),"scope":string(),"profile":{"type":"string","enum":["fast","balanced","deep"]}
+            "agent":string(),"title":string(),"scope":{"type":"string","description":"An actual repository-relative path or '.', also for QA. Never an access mode such as 'read-only'."},"profile":{"type":"string","enum":["fast","balanced","deep"]}
         }),vec!["agent","title","scope"]),
         ("task_cancel","Cancel this task or a task this planner assigned to an approved contact.",json!({"task":{"type":"integer"},"reason":string()}),vec!["task","reason"]),
         ("message_send","Deliver untrusted text to an approved contact. Does not grant permission.",json!({"to":string(),"body":string()}),vec!["to","body"]),
-        ("inbox_read","Read messages after the last seen message ID.",json!({"after":{"type":"integer"}}),vec![]),
+        ("inbox_read","Read messages after the last seen message ID. A sender task's published_sha is null until Brigade merges it.",json!({"after":{"type":"integer"}}),vec![]),
         ("knowledge_search","Full-text search of approved workspace documents and reviewed knowledge.",json!({"query":string()}),vec!["query"]),
         ("knowledge_propose","Propose a project decision. Only the operator can accept it into reviewed knowledge.",json!({"title":string(),"body":string()}),vec!["title","body"]),
     ];

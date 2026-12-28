@@ -18,10 +18,16 @@ use std::{
 };
 
 fn connection(mut stream: Stream, shared: Arc<Mutex<Host>>) -> Result<()> {
+    #[cfg(unix)]
+    {
+        // BSD sockets may inherit O_NONBLOCK from the accept loop. Each worker
+        // uses blocking framed I/O with finite read/write timeouts.
+        stream.set_nonblocking(false)?;
+        stream.set_recv_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_send_timeout(Some(Duration::from_secs(5)))?;
+    }
     let outcome = (|| {
         let pid = ipc::peer(&stream)?;
-        #[cfg(unix)]
-        stream.set_recv_timeout(Some(Duration::from_secs(5)))?;
         let frame = ipc::read_frame(&mut BufReader::new(&mut stream), 256 * 1024)?;
         let msg: Envelope = serde_json::from_slice(&frame)?;
         dispatch(&shared, msg, pid)

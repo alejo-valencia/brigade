@@ -139,6 +139,9 @@ fn key_bytes(k: KeyEvent) -> Vec<u8> {
         return vec![];
     }
     let mut data = match k.code {
+        // On Unix crossterm decodes the raw Ctrl+] byte (0x1d) as Ctrl+5.
+        #[cfg(unix)]
+        KeyCode::Char('5') if k.modifiers == KeyModifiers::CONTROL => vec![0x1d],
         KeyCode::Char(c) if k.modifiers.contains(KeyModifiers::CONTROL) && c.is_ascii() => {
             vec![(c.to_ascii_uppercase() as u8) & 31]
         }
@@ -164,6 +167,7 @@ fn key_bytes(k: KeyEvent) -> Vec<u8> {
     }
     data
 }
+
 fn session(ws: &Workspace, id: i64, term: &mut Term) -> Result<()> {
     let sz = term.size()?;
     let lease = lease(ws, id, sz.width, sz.height.saturating_sub(1))?;
@@ -238,13 +242,42 @@ enum Prompt {
     Goal,
     Cancel(i64),
 }
+fn read_board(mut read: impl FnMut() -> Result<Value>) -> Result<(Board, bool)> {
+    for attempt in 0..3 {
+        match read() {
+            Ok(v) => return Ok((serde_json::from_value(v)?, attempt != 0)),
+            Err(e)
+                if attempt < 2
+                    && e.chain().any(|cause| {
+                        cause.downcast_ref::<io::Error>().is_some_and(|io| {
+                            matches!(
+                                io.kind(),
+                                io::ErrorKind::UnexpectedEof
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::ConnectionReset
+                                    | io::ErrorKind::BrokenPipe
+                            )
+                        })
+                    }) =>
+            {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("the final read returns its result")
+}
 pub fn board(ws: &Workspace) -> Result<()> {
     let (_guard, mut term) = terminal()?;
     let mut selected = None;
     let mut notice = String::new();
     let mut edit: Option<(Prompt, String)> = None;
     loop {
-        let board: Board = serde_json::from_value(call(ws, Request::Status)?)?;
+        let (board, recovered) = read_board(|| call(ws, Request::Status))?;
+        if recovered {
+            notice = "Status connection interrupted; board refreshed.".into();
+        }
         let pos = board
             .tasks
             .iter()
@@ -338,4 +371,38 @@ pub fn board(ws: &Workspace) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    #[test]
+    fn incomplete_status_frame_reconnects_but_a_bad_reply_is_not_retried() {
+        let mut tries = 0;
+        let (_, recovered) = read_board(|| {
+            tries += 1;
+            if tries == 1 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            Ok(serde_json::json!({"tasks":[],"agents":{},"live":{}}))
+        })
+        .unwrap();
+        assert!(recovered);
+        assert_eq!(tries, 2);
+        let mut tries = 0;
+        assert!(read_board(|| {
+            tries += 1;
+            Ok(Value::Null)
+        })
+        .is_err());
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn legacy_ctrl_bracket_detaches_without_consuming_a_plain_five() {
+        let key = |c, modifiers| key_bytes(KeyEvent::new(KeyCode::Char(c), modifiers));
+        assert_eq!(key('5', KeyModifiers::CONTROL), [0x1d]);
+        assert_eq!(key(']', KeyModifiers::CONTROL), [0x1d]);
+        assert_eq!(key('5', KeyModifiers::NONE), b"5");
+    }
 }

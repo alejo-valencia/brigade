@@ -225,12 +225,24 @@ fn wait_for_gate(
             let mut h = shared.lock().expect("host lock");
             let gate = h.gates.get_mut(&task).context("gate no longer running")?;
             if let Some(status) = gate.process.exited()? {
+                let tail = if status.success() {
+                    String::new()
+                } else {
+                    gate.process.tail()
+                };
+                if !h.closing && h.db.task(task)?.state == State::Submitted {
+                    h.db.event(
+                        task,
+                        "gate.exit",
+                        &json!({"code":status.exit_code()}).to_string(),
+                    )?;
+                }
                 ensure!(
                     status.success(),
                     "test gate {:?} failed ({}): {}",
                     program,
                     status.exit_code(),
-                    gate.process.tail()
+                    tail
                 );
                 break;
             }

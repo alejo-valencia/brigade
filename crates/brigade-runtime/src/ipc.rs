@@ -1,5 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use brigade_core::config::{Profile, Settings, Workspace};
+use brigade_core::selection::Policy;
+use brigade_core::store::QaOutcome;
 use interprocess::local_socket::{prelude::*, Listener, ListenerOptions, Name, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +19,10 @@ pub enum Request {
     Config,
     Apply {
         settings: Box<Settings>,
+    },
+    ModelCatalog {
+        driver: String,
+        policy: Policy,
     },
     Gate {
         repo: String,
@@ -44,6 +50,17 @@ pub enum Request {
     },
     Events {
         task: i64,
+    },
+    Route {
+        task: i64,
+    },
+    Feedback {
+        task: i64,
+        passed: bool,
+    },
+    ReleaseCheck {
+        repo: String,
+        commit: String,
     },
     Cancel {
         task: i64,
@@ -101,6 +118,12 @@ pub(crate) fn upload_name(id: uuid::Uuid) -> String {
 pub enum Tool {
     TaskBrief {},
     TaskSubmit {},
+    QaVerdict {
+        source_task: i64,
+        commit: String,
+        outcome: QaOutcome,
+        evidence: String,
+    },
     TaskCreate {
         agent: String,
         title: String,
@@ -145,8 +168,10 @@ pub(crate) struct Endpoint {
 }
 
 pub(crate) fn write_frame(w: &mut impl Write, v: &impl Serialize) -> Result<()> {
-    serde_json::to_writer(&mut *w, v)?;
-    w.write_all(b"\n")?;
+    // Serialize before touching the socket; a serializer emits many tiny writes.
+    let mut frame = serde_json::to_vec(v)?;
+    frame.push(b'\n');
+    w.write_all(&frame)?;
     w.flush()?;
     Ok(())
 }
@@ -154,7 +179,11 @@ pub(crate) fn read_frame(r: &mut impl BufRead, max: u64) -> Result<Vec<u8>> {
     let mut line = Vec::new();
     r.take(max + 1).read_until(b'\n', &mut line)?;
     ensure!(line.len() as u64 <= max, "frame exceeds size limit");
-    ensure!(line.last() == Some(&b'\n'), "incomplete frame");
+    if line.last() != Some(&b'\n') {
+        return Err(
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete frame").into(),
+        );
+    }
     Ok(line)
 }
 pub fn workspace_from_env() -> Result<Workspace> {

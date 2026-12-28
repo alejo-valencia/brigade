@@ -2,6 +2,7 @@ mod demo;
 mod ui;
 use anyhow::{bail, ensure, Context, Result};
 use brigade_core::config::{Driver, Profile, Settings, Workspace};
+use brigade_core::selection::Policy;
 use brigade_runtime::{
     daemon,
     ipc::{self, Request},
@@ -40,6 +41,9 @@ enum Action {
     Init {
         #[arg(long, value_enum)]
         driver: Option<Native>,
+        /// Select named models from this operator-approved YAML catalog for the primary driver.
+        #[arg(long)]
+        model_catalog: Option<PathBuf>,
         #[arg(long)]
         yes: bool,
     },
@@ -98,6 +102,20 @@ enum Action {
     },
     /// Read the audit trail for one task.
     Events { task: i64 },
+    /// Check that all required QA agents passed the exact published branch head. Does not deploy.
+    ReleaseCheck {
+        repo: String,
+        #[arg(long)]
+        commit: String,
+    },
+    /// Preview the model comparison without starting a task, or inspect its recorded launch decision.
+    Route { task: i64 },
+    /// Record the operator's quality assessment of a finished model run.
+    Feedback {
+        task: i64,
+        #[arg(value_enum)]
+        outcome: Outcome,
+    },
     /// Inspect or change workspace configuration (no hand-editing required).
     Config {
         #[command(subcommand)]
@@ -134,6 +152,11 @@ enum Tier {
     Balanced,
     Deep,
 }
+#[derive(Clone, ValueEnum)]
+enum Outcome {
+    Pass,
+    Fail,
+}
 impl From<Tier> for Profile {
     fn from(v: Tier) -> Self {
         match v {
@@ -146,6 +169,11 @@ impl From<Tier> for Profile {
 #[derive(Subcommand)]
 enum ConfigCmd {
     Show,
+    /// Replace one driver's approved model catalog. Use "-" for stdin. Named profile pins are preserved.
+    Catalog {
+        driver: String,
+        file: PathBuf,
+    },
     /// Set a JSON pointer to a YAML value, e.g. /max_runs 3.
     Set {
         pointer: String,
@@ -194,7 +222,24 @@ fn installed(name: &str) -> bool {
             .is_file()
     })
 }
-fn setup(ws: &Workspace, chosen: Option<&Native>, yes: bool) -> Result<Settings> {
+fn read_catalog(file: &Path) -> Result<Policy> {
+    let mut input = String::new();
+    if file == Path::new("-") {
+        io::stdin().read_to_string(&mut input)?;
+    } else {
+        input = fs::read_to_string(file)
+            .with_context(|| format!("read model catalog {}", file.display()))?;
+    }
+    let policy: Policy = serde_yaml_ng::from_str(&input).context("parse model catalog")?;
+    policy.validate()?;
+    Ok(policy)
+}
+fn setup(
+    ws: &Workspace,
+    chosen: Option<&Native>,
+    catalog: Option<&Path>,
+    yes: bool,
+) -> Result<Settings> {
     if !yes {
         ensure!(
             io::stdin().is_terminal(),
@@ -227,6 +272,28 @@ fn setup(ws: &Workspace, chosen: Option<&Native>, yes: bool) -> Result<Settings>
         }
     };
     let mut s = Settings::propose(ws, driver.clone())?;
+    if let Some(file) = catalog {
+        ensure!(driver != Driver::Demo, "demo does not launch a model");
+        ensure!(
+            yes || file != Path::new("-"),
+            "use a catalog file for interactive setup"
+        );
+        let policy = read_catalog(file)?;
+        eprintln!(
+            "Adaptive model selection for {}: {:?}",
+            driver.id(),
+            policy.models.keys().collect::<Vec<_>>()
+        );
+        s.model_selection.insert(driver.id().into(), policy);
+        for route in s
+            .routing
+            .get_mut(driver.id())
+            .context("missing primary driver routes")?
+            .values_mut()
+        {
+            route.model = "auto".into();
+        }
+    }
     eprintln!(
         "Workspace: {}\nRepositories: {}",
         ws.root.display(),
@@ -283,13 +350,17 @@ fn execute() -> Result<()> {
         None => std::env::current_dir()?,
     };
     match &cli.action {
-        Action::Init { driver, yes } => {
+        Action::Init {
+            driver,
+            model_catalog,
+            yes,
+        } => {
             let ws = Workspace::at(&cwd)?;
             ensure!(
                 !ws.dir.exists(),
                 ".brigade already exists; not overwriting it"
             );
-            let cfg = setup(&ws, driver.as_ref(), *yes)?;
+            let cfg = setup(&ws, driver.as_ref(), model_catalog.as_deref(), *yes)?;
             ws.init(&cfg)?;
             return output(
                 serde_json::json!({"initialized":ws.dir,"next":"brigade ui"}),
@@ -380,6 +451,12 @@ fn execute() -> Result<()> {
             review,
         },
         Action::Events { task } => Request::Events { task },
+        Action::ReleaseCheck { repo, commit } => Request::ReleaseCheck { repo, commit },
+        Action::Route { task } => Request::Route { task },
+        Action::Feedback { task, outcome } => Request::Feedback {
+            task,
+            passed: matches!(outcome, Outcome::Pass),
+        },
         Action::Reindex => Request::Reindex,
         Action::Knowledge { cmd } => match cmd {
             KnowledgeCmd::Search { query } => Request::Knowledge { query },
@@ -387,6 +464,10 @@ fn execute() -> Result<()> {
             KnowledgeCmd::Accept { id } => Request::Accept { id },
         },
         Action::Config { cmd } => match cmd {
+            ConfigCmd::Catalog { driver, file } => Request::ModelCatalog {
+                driver,
+                policy: read_catalog(&file)?,
+            },
             ConfigCmd::Show => {
                 let v = ipc::call(&ws, Request::Config)?;
                 if cli.json {

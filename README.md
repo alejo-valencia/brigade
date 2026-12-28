@@ -40,6 +40,8 @@ brigade ui
 
 The wizard lets you choose repositories, a harness, and shared Markdown files. It writes `.brigade/` only after you approve the plan. The board starts the local host for you.
 
+For cost-aware model selection, supply an approved catalog with `brigade init --model-catalog models.yaml`. Run `brigade route <task>` to compare candidates without spending credits. See [adaptive model selection](docs/workspace.md#adaptive-model-selection) for setup and examples.
+
 **3. Give your team a goal.** Press <kbd>a</kbd> to ask the Master Agent for a plan. Select a queued task and press <kbd>s</kbd> to start it. Press <kbd>Enter</kbd> to step into a live worker, or <kbd>Ctrl</kbd> + <kbd>]</kbd> to detach. Setup uses no model credits; live sessions use your provider account.
 
 Set the test command with `brigade config gate <repo> -- <command>`. When a worker submits a change, run `brigade review <id> --diff` to inspect the patch, commit SHA, and test command. Approve them with `brigade merge <id> --commit <sha> --review <review-id>`. Changing the test command requires a fresh review. Brigade merges locally and never pushes.

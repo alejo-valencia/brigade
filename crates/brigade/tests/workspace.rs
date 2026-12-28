@@ -1,4 +1,8 @@
-use brigade_core::{config::Workspace, git};
+use brigade_core::{
+    config::{Driver, Profile, Settings, Workspace},
+    git,
+    store::{QaOutcome, State, Store},
+};
 use brigade_runtime::ipc::{call, workspace_from_env, Request, Tool};
 use serde_json::Value;
 use std::{
@@ -211,6 +215,45 @@ fn setup_does_not_connect_repositories_based_on_their_names() {
 }
 
 #[test]
+fn copilot_auto_uses_provider_effort_in_fresh_and_legacy_workspaces() {
+    let temp = tempfile::tempdir().unwrap();
+    git::git(temp.path(), &["init", "-b", "main"]).unwrap();
+    let ws = Workspace::at(temp.path()).unwrap();
+    let mut cfg = Settings::propose(&ws, Driver::Copilot).unwrap();
+    for profile in [Profile::Fast, Profile::Balanced, Profile::Deep] {
+        assert!(cfg
+            .route(&Driver::Copilot, &profile)
+            .unwrap()
+            .effort
+            .is_none());
+    }
+    let routes = cfg.routing.get_mut("copilot").unwrap();
+    let deep = routes.get_mut("deep").unwrap();
+    deep.effort = Some("high".into());
+    let legacy = cfg
+        .effective_route(&Driver::Copilot, &Profile::Deep)
+        .unwrap();
+    assert!(legacy.effort.is_none());
+    assert_eq!(legacy.context.as_deref(), Some("long_context"));
+    cfg.routing
+        .insert("custom".into(), cfg.routing["copilot"].clone());
+    let custom = cfg
+        .effective_route(&Driver::Custom("custom".into()), &Profile::Deep)
+        .unwrap();
+    assert_eq!(custom.effort.as_deref(), Some("high"));
+    cfg.routing
+        .get_mut("copilot")
+        .unwrap()
+        .get_mut("deep")
+        .unwrap()
+        .model = "named-model".into();
+    let named = cfg
+        .effective_route(&Driver::Copilot, &Profile::Deep)
+        .unwrap();
+    assert_eq!(named.effort.as_deref(), Some("high"));
+}
+
+#[test]
 fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
     let f = Fixture::new();
     let root = &f.ws.root;
@@ -300,12 +343,20 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
     assert!(!cli(root, &["review", &obsolete.to_string()])
         .status
         .success());
+    let mut store = Store::open(&f.ws).unwrap();
+    let handoff = store
+        .message(approved, "alpha-qa", "Please verify this change")
+        .unwrap();
     assert!(cli(root, &["attach", "alpha-dev", "--line", "finish"])
         .status
         .success());
     let submitted = f.state(approved, "submitted", true);
     let sha = submitted["sha"].as_str().unwrap();
     assert_ne!(sha, original);
+    assert_eq!(
+        store.inbox("alpha-qa", handoff - 1).unwrap()[0].get("published_sha"),
+        Some(&Value::Null)
+    );
     let first = review(root, approved);
     assert_eq!(first["commit"], sha);
     assert!(Path::new(first["executable"]["path"].as_str().unwrap()).is_absolute());
@@ -342,6 +393,13 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
         !failed.status.success() && String::from_utf8_lossy(&failed.stderr).contains("test gate")
     );
     assert!(!merge(root, approved, sha, &second).status.success());
+    let task_record = store.task(approved).unwrap();
+    let outcomes = || {
+        store
+            .model_history(&task_record, "demo", task_record.profile)
+            .unwrap()["fixture"]
+    };
+    assert_eq!(outcomes().failures, 1);
     assert_eq!(
         git::git(&root.join("alpha"), &["rev-parse", "HEAD"]).unwrap(),
         original
@@ -384,6 +442,11 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
         String::from_utf8_lossy(&result.stderr)
     );
     let merged: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!((outcomes().passes, outcomes().failures), (1, 0));
+    assert_eq!(
+        store.inbox("alpha-qa", handoff - 1).unwrap()[0]["published_sha"],
+        sha
+    );
     assert_eq!(
         git::git(&root.join("alpha"), &["rev-parse", "HEAD"]).unwrap(),
         sha
@@ -635,6 +698,233 @@ fn concurrent_approvals_for_one_base_publish_only_one_commit() {
     });
     assert_eq!(winners.len(), 1);
     assert_eq!(git::base(&root.join("alpha"), "main").unwrap(), winners[0]);
+}
+
+#[test]
+fn a_board_larger_than_a_local_socket_buffer_is_returned_in_full() {
+    let f = Fixture::new();
+    let title = "Long read-only status description. ".repeat(185);
+    for _ in 0..8 {
+        ok(
+            &f.ws.root,
+            &["add", "alpha-dev", &title, "--scope", "demo.txt"],
+        );
+    }
+    for _ in 0..4 {
+        let board = ok(&f.ws.root, &["status", "--json"]);
+        assert_eq!(board["tasks"].as_array().unwrap().len(), 8);
+        assert!(board["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["title"] == title));
+    }
+}
+
+#[test]
+fn release_requires_finished_independent_passes_on_the_actual_merged_head() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let mut db = Store::open(&f.ws).unwrap();
+    let sha = git::base(&root.join("alpha"), "main").unwrap();
+    let dev = ok(
+        root,
+        &["add", "alpha-dev", "Build feature", "--scope", "demo.txt"],
+    )["id"]
+        .as_i64()
+        .unwrap();
+    db.change(
+        dev,
+        &[State::Queued],
+        State::Merged,
+        "fixture publication",
+        Some(&sha),
+    )
+    .unwrap();
+    let release = || cli(root, &["release-check", "alpha", "--commit", &sha]);
+    assert!(!release().status.success());
+    assert!(
+        !cli(root, &["add", "alpha-qa", "Verify", "--scope", "read-only"])
+            .status
+            .success()
+    );
+    for (outcome, ready) in [
+        (QaOutcome::Fail, false),
+        (QaOutcome::Blocked, false),
+        (QaOutcome::Pass, true),
+    ] {
+        let qa = ok(root, &["add", "alpha-qa", "Assess released revision"])["id"]
+            .as_i64()
+            .unwrap();
+        ok(root, &["start", &qa.to_string()]);
+        let task = db.task(qa).unwrap();
+        assert!(db
+            .qa_verdict(&task, dev, "wrong", outcome, "observations")
+            .is_err());
+        db.qa_verdict(
+            &task,
+            dev,
+            &sha,
+            outcome,
+            "observations from the independent check",
+        )
+        .unwrap();
+        assert!(
+            !release().status.success(),
+            "a running QA task cannot sign off"
+        );
+        assert!(db
+            .qa_verdict(&task, dev, &sha, QaOutcome::Pass, "second verdict")
+            .is_err());
+        assert!(cli(root, &["attach", &qa.to_string(), "--line", "finish"])
+            .status
+            .success());
+        f.state(qa, "done", true);
+        assert_eq!(release().status.success(), ready);
+    }
+    git::git(
+        &root.join("alpha"),
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@localhost",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Different candidate",
+        ],
+    )
+    .unwrap();
+    assert!(
+        !release().status.success(),
+        "old approval must not release an old branch head"
+    );
+    let now = git::base(&root.join("alpha"), "main").unwrap();
+    assert!(!cli(root, &["release-check", "alpha", "--commit", &now])
+        .status
+        .success());
+}
+
+#[test]
+fn adaptive_routing_learns_from_outcomes_and_preserves_the_dispatched_choice() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let mut cfg = call(&f.ws, Request::Config).unwrap();
+    cfg["harnesses"]["ranked"] = serde_json::json!({"program":std::env::current_exe().unwrap(),
+        "args":["--ignored","--exact","selected_model_fixture","--nocapture","{model}"]});
+    cfg["routing"]["ranked"] = serde_json::json!({"fast":{"model":"auto"},"balanced":{"model":"auto"},
+        "deep":{"model":"auto","context":"long_context"}});
+    cfg["agents"]["alpha-qa"]["driver"] = "ranked".into();
+    call(
+        &f.ws,
+        Request::Apply {
+            settings: Box::new(serde_json::from_value(cfg).unwrap()),
+        },
+    )
+    .unwrap();
+    let catalog = root.join("catalog.yaml");
+    fs::write(&catalog,"models:\n  swift: {capability: fast, input_aic_per_million: 10, output_aic_per_million: 10}\n  thorough: {capability: deep, input_aic_per_million: 11, output_aic_per_million: 11, long_context: true}\n").unwrap();
+    ok(
+        root,
+        &["config", "catalog", "ranked", catalog.to_str().unwrap()],
+    );
+    let queue = |title| {
+        ok(root, &["add", "alpha-qa", title])["id"]
+            .as_i64()
+            .unwrap()
+    };
+    let route = |id: i64| ok(root, &["route", &id.to_string()]);
+    let first = queue("Check spelling; fixture exits before submission");
+    let next = queue("Check spelling in README");
+    let hard = queue("Verify rollback across repositories");
+    let preview = route(first);
+    assert_eq!(preview["source"], "preview");
+    assert_eq!(preview["decision"]["route"]["model"], "swift");
+    assert_eq!(route(hard)["decision"]["route"]["model"], "thorough");
+    assert!(ok(root, &["status", "--json"])["live"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+    ok(root, &["start", &first.to_string()]);
+    until(|| {
+        let board = ok(root, &["status", "--json"]);
+        board["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| {
+                t["id"] == first
+                    && t["state"] == "failed"
+                    && board["live"].get(first.to_string()).is_none()
+            })
+            .then_some(())
+    });
+    let preview = route(next);
+    assert_eq!(preview["decision"]["route"]["model"], "thorough");
+    assert_eq!(
+        preview["decision"]["candidates"][1]["history"]["failures"],
+        1
+    );
+    let launch = ok(root, &["start", &next.to_string()]);
+    assert_eq!(launch["route"]["model"], "thorough");
+    f.state(next, "done", true);
+    let recorded = route(next);
+    assert_eq!(recorded["source"], "recorded");
+    assert_eq!(recorded["decision"], preview["decision"]);
+    ok(root, &["feedback", &first.to_string(), "pass"]);
+    let fresh = queue("Check spelling in the guide");
+    assert_eq!(route(fresh)["decision"]["route"]["model"], "swift");
+    ok(
+        root,
+        &[
+            "config",
+            "set",
+            "/model_selection/ranked/max_estimated_aic",
+            "0",
+        ],
+    );
+    let blocked = cli(root, &["start", &fresh.to_string()]);
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("remains queued"));
+    assert!(!f.ws.tree("alpha", fresh).exists());
+    assert!(route(fresh)["decision"]["route"].is_null());
+    assert_eq!(route(next), recorded);
+    ok(
+        root,
+        &["config", "set", "/routing/ranked/fast/model", "pinned"],
+    );
+    assert_eq!(route(fresh)["decision"]["route"]["model"], "pinned");
+}
+
+#[test]
+#[ignore = "managed model argument probe launched by adaptive_routing_learns_from_outcomes_and_preserves_the_dispatched_choice"]
+fn selected_model_fixture() {
+    let ws = workspace_from_env().unwrap();
+    let brief = call(
+        &ws,
+        Request::Tool {
+            call: Tool::TaskBrief {},
+        },
+    )
+    .unwrap();
+    let argument = std::env::args().next_back().unwrap();
+    assert_eq!(brief["route"]["model"], argument);
+    if !brief["task"]["title"]
+        .as_str()
+        .unwrap()
+        .contains("exits before submission")
+    {
+        call(
+            &ws,
+            Request::Tool {
+                call: Tool::TaskSubmit {},
+            },
+        )
+        .unwrap();
+    }
 }
 
 #[test]

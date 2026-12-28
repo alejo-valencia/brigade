@@ -1,0 +1,289 @@
+//! A team in tmux with a robot instead of Copilot. No account and no credits.
+mod common;
+use common::*;
+use std::fs;
+
+/// It runs each line "DO: <command>" that it receives, and writes down everything that it hears.
+const ROBOT: &str = r#"#!/bin/bash
+notes="${COPILOT_CUSTOM_INSTRUCTIONS_DIRS%%,*}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --interactive) first="$2"; shift ;;
+    --session-id) echo "$2" >> "$notes/conversations"; shift ;;
+    --model) echo "$2" >> "$notes/models"; shift ;;
+    --fail) echo "error: this robot is broken"; exit 1 ;;
+  esac
+  shift
+done
+hear() {
+  printf '%s\n' "$1" >> "$notes/heard"
+  printf '%s\n' "$1" | sed -n 's/^DO: //p' | while IFS= read -r line; do bash -c "$line" < /dev/null; done
+}
+[ -n "$first" ] && hear "$first"
+while printf '❯ ' && IFS= read -r line; do hear "$line"; done
+"#;
+fn team() -> Stage {
+    let stage = Stage::new(ROBOT);
+    stage.ok("user", &["init"]);
+    stage
+}
+impl Stage {
+    fn heard(&self, agent: &str) -> String {
+        self.file(&format!(".brigade/run/{agent}/heard"))
+    }
+    fn state(&self, agent: &str) -> String {
+        let list = self.ok("user", &["list"]);
+        let (_, rest) = list.split_once(&format!("{agent}: ")).unwrap();
+        rest.lines().next().unwrap().to_owned()
+    }
+    /// Change the settings of an agent.
+    fn set(&self, agent: &str, from: &str, to: &str) {
+        let file = self.root.join(format!(".brigade/agents/{agent}.md"));
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains(from), "{text}");
+        fs::write(file, text.replace(from, to)).unwrap();
+    }
+}
+const BUILD: &str = "Add discounts\nDO: echo half > fares.txt && git add . && git commit -qm 'Add discounts' && brigade send main 'Done, tests pass'";
+
+#[test]
+fn a_new_team_has_rules_and_one_file_for_each_agent() {
+    let s = team();
+    let agents = names(&s.root.join(".brigade/agents"));
+    assert_eq!(
+        agents,
+        [
+            "ios-dev.md",
+            "ios-qa.md",
+            "main.md",
+            "web-dev.md",
+            "web-qa.md"
+        ]
+    );
+    assert!(s.refused("user", &["init"]).contains("already has a team"));
+    let list = s.ok("user", &["list"]);
+    assert!(list.starts_with("main: not open"), "{list}");
+    assert!(
+        list.contains("does: Builds and corrects code in ios"),
+        "{list}"
+    );
+    // One repository does not need its name in front of each agent.
+    let one = tempfile::tempdir().unwrap();
+    fs::create_dir(one.path().join(".git")).unwrap();
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_brigade"))
+        .arg("init")
+        .env_remove("BRIGADE_ROOT")
+        .current_dir(one.path())
+        .output()
+        .unwrap();
+    assert!(run.status.success());
+    let agents = names(&one.path().join(".brigade/agents"));
+    assert_eq!(agents, ["dev.md", "main.md", "qa.md"]);
+}
+
+#[test]
+fn an_agent_works_in_its_own_checkout_and_reports_to_main() {
+    let s = team();
+    fs::write(s.root.join(".brigade/TEAM.md"), "Prices are in cents.\n").unwrap();
+    let said = s.ok("main", &["start", "web-dev", "--model", "small", BUILD]);
+    assert!(said.contains("branch brigade/web-dev-1"), "{said}");
+    s.until("report in main", || {
+        s.heard("main")
+            .contains("Message from web-dev:\nDone, tests pass")
+    });
+    assert!(s
+        .heard("web-dev")
+        .starts_with("Message from main:\nAdd discounts"));
+    assert_eq!(s.file(".brigade/run/web-dev/models"), "small\n");
+    let rules = s.file(".brigade/run/web-dev/brigade.instructions.md");
+    for text in [
+        "You are `web-dev`",
+        "Prices are in cents.",
+        "`brigade/web-dev-1`",
+    ] {
+        assert!(rules.contains(text), "{text} is missing in {rules}");
+    }
+    assert_eq!(
+        s.git("web", &["show", "brigade/web-dev-1:fares.txt"]),
+        "half"
+    );
+    assert!(!s.root.join("web/fares.txt").exists());
+    // Another agent checks exactly this commit in a clean checkout.
+    s.ok(
+        "main",
+        &[
+            "start",
+            "web-qa",
+            "--at",
+            "brigade/web-dev-1",
+            "Check it\nDO: cat fares.txt > seen.txt",
+        ],
+    );
+    s.until("the file in the checkout of QA", || {
+        s.file(".brigade/worktrees/web-qa-1/seen.txt") == "half\n"
+    });
+    let log = s.ok("user", &["log"]);
+    assert!(
+        log.contains("main started web-dev:\n  Add discounts"),
+        "{log}"
+    );
+    assert!(
+        log.contains("web-dev to main:\n  Done, tests pass"),
+        "{log}"
+    );
+    let again = s.refused("main", &["start", "web-dev", "More"]);
+    assert!(again.contains("send it a message"), "{again}");
+    let closed = s.refused("main", &["send", "ios-dev", "Hello"]);
+    assert!(closed.contains("brigade start ios-dev"), "{closed}");
+}
+
+#[test]
+fn a_person_opens_the_team_and_messages_wait_while_the_person_types() {
+    let s = Stage::new(ROBOT);
+    s.person_opens_the_team();
+    s.until("question", || s.person_sees("Create the team? [Y/n]"));
+    assert!(s.person_sees("without a question"));
+    s.person_types(&["Enter"]);
+    s.until("team", || {
+        s.person_sees("ctrl+b 0-9: open an agent") && s.person_sees("❯")
+    });
+    assert!(s.person_sees("ios-qa   not open"));
+    s.person_types(&["-l", "half a sentence"]);
+    s.until("draft", || s.person_sees("❯ half a sentence"));
+    let said = s.ok("web-dev", &["send", "main", "The contract changed"]);
+    assert_eq!(said, "main gets it when its input line is free.");
+    s.until("hint", || s.person_sees("1 message waits"));
+    assert_eq!(s.heard("main"), "");
+    s.person_types(&["C-u"]);
+    s.until("message", || {
+        s.heard("main").contains("Message from web-dev:")
+    });
+    s.until("rest", || s.heard("main").contains("The contract changed"));
+    assert!(!s.heard("main").contains("half a sentence"));
+    s.until("list without the hint", || {
+        !s.person_sees("1 message waits")
+    });
+}
+
+#[test]
+fn main_hears_one_time_about_an_agent_that_stops_silently() {
+    let s = team();
+    s.ok(
+        "main",
+        &[
+            "start",
+            "web-dev",
+            "Think\nDO: echo I cannot find the contract",
+        ],
+    );
+    s.until("note", || {
+        s.heard("main")
+            .contains("web-dev stopped without a message")
+    });
+    s.until("screen", || {
+        s.heard("main").contains("I cannot find the contract")
+    });
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    assert_eq!(s.heard("main").matches("Note from Brigade").count(), 1);
+    assert!(s.state("web-dev").starts_with("idle"));
+}
+
+#[test]
+fn stop_keeps_work_and_removes_what_nobody_needs() {
+    let s = team();
+    let checkouts = || names(&s.root.join(".brigade/worktrees"));
+    s.ok("main", &["start", "web-dev", BUILD]);
+    s.until("commit", || s.heard("main").contains("Done"));
+    s.ok(
+        "main",
+        &["start", "web-qa", "--at", "brigade/web-dev-1", "Check it"],
+    );
+    assert_eq!(checkouts(), ["web-dev-1", "web-qa-1"]);
+    let said = s.ok("main", &["stop", "web-dev"]);
+    assert!(said.contains("brigade/web-dev-1 stays"), "{said}");
+    s.ok("main", &["stop", "web-qa"]);
+    assert_eq!(checkouts(), [""; 0]);
+    assert_eq!(s.branches("web"), ["brigade/web-dev-1", "main"]);
+    // The next work starts after the merge, and a merged branch goes.
+    s.git("web", &["merge", "-q", "--ff-only", "brigade/web-dev-1"]);
+    s.ok(
+        "main",
+        &["start", "web-dev", "Next\nDO: echo new > draft.txt"],
+    );
+    assert_eq!(s.branches("web"), ["brigade/web-dev-2", "main"]);
+    s.until("draft", || {
+        s.root
+            .join(".brigade/worktrees/web-dev-2/draft.txt")
+            .exists()
+    });
+    let said = s.ok("user", &["stop", "--all"]);
+    assert!(said.contains("files without a commit"), "{said}");
+    assert_eq!(s.file(".brigade/worktrees/web-dev-2/draft.txt"), "new\n");
+    assert!(s.state("main").starts_with("not open"));
+}
+
+#[test]
+fn continue_opens_the_same_conversation_and_checkout() {
+    let s = team();
+    s.ok("main", &["start", "web-dev", BUILD]);
+    s.until("commit", || s.heard("main").contains("Done"));
+    s.ok("main", &["stop", "web-dev"]);
+    s.ok(
+        "main",
+        &[
+            "start",
+            "web-dev",
+            "--continue",
+            "Half must be 50\nDO: cat fares.txt > seen.txt",
+        ],
+    );
+    s.until("the earlier file", || {
+        s.file(".brigade/worktrees/web-dev-1/seen.txt") == "half\n"
+    });
+    let conversations = s.file(".brigade/run/web-dev/conversations");
+    let ids: Vec<_> = conversations.lines().collect();
+    assert!(ids.len() == 2 && ids[0] == ids[1], "{ids:?}");
+}
+
+#[test]
+fn problems_are_visible_and_stay_with_one_agent() {
+    let s = team();
+    s.set(
+        "web-dev",
+        "worktree: true",
+        "worktree: true\nargs: [--fail]",
+    );
+    let said = s.refused("main", &["start", "web-dev", "Build"]);
+    assert!(said.contains("this robot is broken"), "{said}");
+    assert_eq!(s.state("web-dev"), "ended with an error");
+    s.set("ios-dev", "does:", "dose:");
+    let list = s.ok("user", &["list"]);
+    assert!(
+        list.contains("agents/ios-dev.md: unknown field `dose`"),
+        "{list}"
+    );
+    s.ok(
+        "main",
+        &[
+            "start",
+            "web-qa",
+            "Check\nDO: brigade send main 'I still work'",
+        ],
+    );
+    s.until("message", || s.heard("main").contains("I still work"));
+}
+
+#[test]
+fn a_message_for_the_user_is_a_notification() {
+    let s = team();
+    s.program(
+        "osascript",
+        "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/shown\"\n",
+    );
+    s.ok("main", &["send", "user", "10 or 15 percent?\" & (quit)"]);
+    let shown = fs::read_to_string(s.path("bin/shown")).unwrap();
+    assert!(
+        shown.ends_with("10 or 15 percent?\" & (quit)\nBrigade: main\n"),
+        "{shown}"
+    );
+}

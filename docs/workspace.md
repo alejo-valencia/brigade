@@ -8,7 +8,7 @@ commit before a task can start. Init will not overwrite an existing `.brigade`.
 
 The wizard proposes a workspace master and a PM, developer, and QA agent for
 each selected repo. It does not infer relationships between repositories.
-`init --driver demo|copilot|claude --yes` accepts the setup defaults,
+`init --driver demo|copilot --yes` accepts the setup defaults,
 including root Markdown files and `docs/`, without prompts.
 
 ```text
@@ -35,7 +35,7 @@ checkout's local `info/exclude`.
 brigade config show
 brigade config set /max_runs 3
 brigade config set /max_minutes 20
-brigade config set /routing/claude/deep/model opus
+brigade config set /routing/copilot/deep/model <model-id>
 brigade config gate alpha -- cargo test --locked
 brigade config apply ./reviewed-workspace.yaml
 brigade add alpha-dev "Improve error messages" --scope src --profile balanced
@@ -99,13 +99,12 @@ a new task. Brigade does not auto-import legacy worktrees or old approvals.
 ## Routes, teams and drivers
 
 The shipped routing profiles are `fast`, `balanced`, and `deep`. Planning
-defaults to deep, development to balanced, and QA to fast. Planners can
-request a profile for a task. The operator controls the actual model, effort,
+defaults to deep. Development and QA default to balanced. A planner must state
+the profile of each task it creates, with a reason. The operator controls the actual model, effort,
 and context settings for each harness. Copilot's initial routes use its
 `auto` model selection. Without a catalog, Copilot chooses its own effort with `auto`; even if an
 older workspace specifies an effort, Brigade omits it from the effective
-route. Select a supported named Copilot model to set an explicit effort.
-Claude's routes use native model aliases. These are editable
+route. Select a supported named Copilot model to set an explicit effort. These are editable
 profiles, not a live pricing or capabilities database. Unsupported provider
 options can fail at launch. The wall-time limit is not a credit or dollar cap.
 
@@ -138,10 +137,12 @@ their behavior. To delegate again, remove the driver's entry from
 
 The comparison works as follows:
 
-1. Brigade estimates difficulty from the brief, scope, and role. For example,
-   a Markdown spelling fix can use `fast`; rollback or cross-repository work
-   needs `deep`. On an adaptive route the requested profile sets a minimum,
-   not permission to downgrade a hard task.
+1. The planner states the difficulty and the reason. Brigade also looks for
+   words that signal risk, such as a crash, a retry, access, money or private
+   data. The higher of the two levels applies, so a word can raise the level
+   but never lower it. Planning is always `deep`. The words are only a safety
+   net: on 24 briefs that were not used to write them, they missed 5 of the
+   risky ones.
 2. It excludes models below that level, models missing a requested context
    or effort, and estimates above `max_estimated_aic` (optional). It estimates
    **input/output tokens per run** at 12,000/1,000 for fast, 40,000/2,500 for
@@ -155,14 +156,24 @@ The comparison works as follows:
    `brigade route <id>` shows why each candidate was excluded.
 
 History uses up to 64 recent assessed tasks from this workspace with the same
-agent, repository, driver, and difficulty. A merge counts as a pass. A failed
-test gate or a run that exits before submitting counts as a failure. A later
-merge supersedes the earlier gate failure; multiple gate attempts are not
-multiple samples. An unlabeled QA `done`, a canceled run without a failed
-gate, and a provider-selected `auto` model are not evidence of model quality.
-Use `brigade feedback <id> pass` or `brigade feedback <id> fail` to assess a
-finished named-model run. A correction replaces that task's assessment; it
-does not rewrite prior launch decisions or grant merge approval.
+agent, repository, driver, and difficulty. The most recent QA verdict on a
+developer's commit decides: `pass` is a success and `fail` is a failure. In a
+repository without a QA agent, a merge counts as a success. A failed test gate,
+or a run that used Brigade and then stopped without submitting, is a failure.
+These are not evidence of model quality: a `blocked` verdict, a start that never
+reached Brigade (for example an expired login), a canceled run without a failed
+gate, and a provider-selected `auto` model.
+Use `brigade feedback <id> pass|fail` to assess a finished named-model run
+yourself, or `ignore` to remove it from the history. The last assessment
+replaces the earlier one; it does not rewrite prior launch decisions or grant
+merge approval.
+
+`config catalog` prints a warning for each profile that is pinned to a named
+model, because the catalog does not apply there. An optional `workload_estimates`
+entry for a named agent replaces the default token estimate with a comparable
+earlier measurement, for example
+`backend-qa: {tokens: {input: 90000, output: 2000}, samples: 3, source: "prior QA receipts"}`.
+The route receipt keeps the source of the estimate.
 
 ### Team assignments and custom drivers
 
@@ -196,33 +207,30 @@ routing:
 
 `{brief}`, `{mcp}`, `{model}`, `{effort}`, and `{context}` replace whole
 arguments. No shell evaluates them. A custom driver must accept the specified
-arguments and start Brigade's MCP bridge inside its managed session. GitHub
-Copilot CLI and Claude Code have native Rust command builders; their normal
-approval UI remains active. Built-in drivers do not request unrestricted tool
-access.
+arguments and start Brigade's MCP bridge inside its managed session.
 
-## Knowledge and messages
+Brigade does not change Copilot's permission mode yet. Agents use the mode in
+your own Copilot settings: with `manual`, a run waits for your approval in its
+terminal; with `allow-all`, only the actions that Brigade denies are blocked.
 
-### Release readiness
+## Release readiness
 
 A local merge is not a release. For a published handoff, independent QA calls
 `qa_verdict` with the source developer task, its full merged commit, `pass`,
 `fail`, or `blocked`, and concrete test evidence. Its checkout base and
-repository must match. The QA agent still submits its task normally. Messages,
+repository must match, and Brigade compares the checked-out files with the
+commit: a QA agent that changed a tracked file must restore it and test again. The QA agent still submits its task normally. Messages,
 model feedback and `done` alone do not authorize release.
 
 Run `brigade release-check <repo> --commit <full-sha>` before promotion.
 It exits nonzero unless the current configured branch head is that exact
 Brigade publication and each configured QA agent for the repository has a
-completed PASS. For each agent, the newest task with a recorded verdict on
-that publication supersedes its previous verdict. A replacement commit needs
+completed PASS. For each agent, the most recently recorded verdict on
+that publication replaces its previous verdict. The board shows `QA pass`,
+`QA FAIL` or `QA blocked` for each finished QA task. A replacement commit needs
 fresh evidence. This check does not deploy or alter the repository.
 
-An optional selector `workload_estimates` entry for a named agent can replace
-the default token estimate with a comparable prior measurement. For example,
-`backend-qa: {tokens: {input: 90000, output: 2000}, samples: 3, source: "prior QA receipts"}`.
-Use prior runs only; label the rate source and measure forecast error against
-the next run. The route receipt preserves the calibration behind the estimate.
+## Knowledge and messages
 
 Agents use the stdio Model Context Protocol (MCP) interface to read their
 brief and contacts, propose tasks, send messages, read their inbox, submit

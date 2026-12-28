@@ -17,13 +17,15 @@
 
 Open a folder of Git repositories, give the **Master Agent** a goal, and watch your team work from one terminal. Each worker gets an independent Git checkout with no remote. Step into a session to steer it, then detach while it keeps running.
 
+**Supported today: macOS with GitHub Copilot CLI.** Linux, Windows and Claude Code are not supported yet.
+
 **Use trusted repositories and harnesses.** This preview runs agents as your OS user. Separate Git stores are not an OS sandbox.
 
 **You define the workflow.** Choose the agents, their harnesses, and which tasks to start. Repositories stay independent unless you configure a rule that connects them.
 
 ## Get started
 
-**1. Install the CLI.** You need Git, stable Rust, and a native C compiler. Install and sign in to at least one supported agent CLI: GitHub Copilot CLI or Claude Code.
+**1. Install the CLI.** You need a Mac with Git, stable Rust, and the Xcode command line tools. Install [GitHub Copilot CLI](https://docs.github.com/en/copilot/concepts/agents/about-copilot-cli) and sign in.
 
 ```sh
 git clone https://github.com/alejo-valencia/brigade.git
@@ -47,3 +49,5 @@ For cost-aware model selection, supply an approved catalog with `brigade init --
 Set the test command with `brigade config gate <repo> -- <command>`. When a worker submits a change, run `brigade review <id> --diff` to inspect the patch, commit SHA, and test command. Approve them with `brigade merge <id> --commit <sha> --review <review-id>`. Changing the test command requires a fresh review. Brigade merges locally and never pushes.
 
 [Workspace guide](docs/workspace.md) · [Architecture and trust limits](docs/architecture.md) · [Brand portrait](docs/assets/brigade-portrait.svg)
+
+Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

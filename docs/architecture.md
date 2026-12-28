@@ -55,11 +55,16 @@ Harnesses and project test tools are separate programs.
    and the merge itself refuses to overwrite ignored operator files.
    No push, force-merge,
    automatic rebase or conflict resolution is performed.
-5. The SQLite transaction that marks a task merged also records `task.merged`
+5. A QA agent records an immutable verdict for one developer task and commit.
+   Before Brigade accepts it, it compares every tracked file in the QA checkout
+   with that commit in a fresh copy, without running Git in the agent's
+   checkout. `release-check` needs the most recent verdict of each QA agent
+   to be a pass for the current branch head.
+6. The SQLite transaction that marks a task merged also records `task.merged`
    and any matching planning tasks. The source-task/rule pair is unique.
    With no configured rule, a merge creates no follow-up task. Failed and
    canceled submissions do not trigger follow-up work.
-6. Cancellation revokes run access, interrupts the session, then stops its
+7. Cancellation revokes run access, interrupts the session, then stops its
    managed process group or Job Object if needed. It does not undo previous
    filesystem writes. Failed, canceled, and submitted worktrees are retained.
 
@@ -103,9 +108,9 @@ Unix uses a private Unix-domain socket and POSIX PTYs. It signals the owned
 process group while its directly spawned leader still pins the group ID.
 Other live groups in that terminal session remain quarantined (including
 their checkout and IPC restrictions) until they exit. Brigade does not kill
-processes discovered by a numeric PID scan. Windows
-uses a local named pipe, ConPTY, and a Job Object. A trusted Windows bootstrap
-waits for job assignment before starting the selected executable. Processes
+processes discovered by a numeric PID scan. This version supports macOS only.
+The source still contains the Windows and Linux process code of an earlier
+preview; nothing tests it now. Processes
 that leave managed containment and host crashes are outside the cancel
 guarantee. On restart, interrupted runs are recorded, not silently resumed;
 the daemon never signals a PID saved by a previous process. Ports, simulators,
@@ -132,22 +137,20 @@ keyboard owners, canceled work during a running gate, failed tests, exact
 commit approval, protected file history, knowledge review and merge-triggered
 handoffs. It also checks that adaptive routing passes the selected model ID
 to the harness, learns from finished runs, and leaves over-budget tasks
-queued. Three fixture executables run inside managed agent or gate terminals.
+queued. Fixture executables run inside managed agent and gate terminals.
 
 The [Rust workspace workflow](../.github/workflows/ci.yml) checks pull
 requests to `main`, pushes to `main`, and merge-queue candidates. It checks
 formatting once, then runs Clippy, the tests, and the release CLI (`--version`)
-on Windows, Linux, and a native Intel macOS runner. Manual runs and `v*`
-tags also run that same suite on an Apple Silicon macOS runner. The gate
-requires every scheduled platform to pass. No provider account or secret
-is needed.
+on Apple Silicon and Intel macOS runners. The gate requires both to pass. No
+provider account or secret is needed.
 
-For merge protection, require a pull request and the **`Brigade CI gate`**
-check from GitHub Actions on the up-to-date commit. This single check reports
+The `main` branch accepts a commit only if the **`Brigade CI gate`** check from
+GitHub Actions passed on it. This single check reports
 success only if formatting and every native job pass. A skipped, canceled,
 or failed dependency is not a pass. No path filters exclude documentation
 changes.
 
-These checks cover Brigade itself. They do not prove that a live Copilot or
-Claude session works: that requires installed CLIs, a login, tool approvals,
-and a separate provider conformance pass.
+These checks cover Brigade itself. They do not prove that a live Copilot
+session works: that requires an installed CLI, a login, tool approvals, and a
+separate provider conformance pass.

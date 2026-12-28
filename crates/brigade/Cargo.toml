@@ -3,6 +3,7 @@ name = "brigade"
 description = "The Rust control plane for parallel, multi-harness coding teams"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 repository.workspace = true
 publish.workspace = true
 

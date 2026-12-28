@@ -298,6 +298,44 @@ fn work_waits_for_the_tasks_it_needs() {
 }
 
 #[test]
+fn qa_that_a_planner_puts_after_its_developer_starts_at_the_submission() {
+    let f = team("qa_and_fixes");
+    let dev = f.order("alpha-dev", "write demo.txt good", "demo.txt", &[]);
+    let id = dev.to_string();
+    // Planners write both forms: "after" alone, and "after" together with "verifies".
+    let qa = f.order(
+        "alpha-qa",
+        "Check the feature",
+        ".",
+        &["--after", &id, "--verifies", &id],
+    );
+    f.begin(dev);
+    f.stage(dev, "ready to merge");
+    assert_eq!(f.card(qa)["verdict"], "pass");
+    assert!(f.approve(dev).status.success());
+    let next = f.order("alpha-dev", "write demo.txt better", "demo.txt", &[]);
+    let id = next.to_string();
+    // Only a real circle remains: the check waits for work that waits for the checked change.
+    let later = f.order(
+        "alpha-dev2",
+        "write two.txt good",
+        "two.txt",
+        &["--after", &id],
+    );
+    let needs = later.to_string();
+    f.order(
+        "alpha-qa",
+        "Check it",
+        ".",
+        &["--after", &needs, "--verifies", &id],
+    );
+    f.begin(next);
+    let card = until(|| Some(f.card(next)).filter(|c| c["needs_you"].is_string()));
+    let text = card["needs_you"].as_str().unwrap();
+    assert!(text.contains("wait for each other"), "{text}");
+}
+
+#[test]
 fn parallel_changes_in_one_repository_both_land() {
     let f = team("qa_and_fixes");
     let one = f.order("alpha-dev", "write one.txt good", "one.txt", &[]);

@@ -185,8 +185,18 @@ impl Store {
     }
     /// What a queued task waits for. QA results count only as a pass.
     pub fn waits_for(&self, t: &Task) -> Result<Option<Wait>> {
+        let link = self.link(t.id)?;
+        let verified = match link.filter(|l| l.relation == Relation::Verifies) {
+            Some(link) => Some(self.current(link.task)?.id),
+            None => None,
+        };
         for id in self.needs(t.id)? {
             let work = self.current(id)?;
+            // Planners write "QA after the developer". The merge needs this QA, so it cannot wait
+            // for the merge. The submission is enough.
+            if Some(work.id) == verified {
+                continue;
+            }
             let name = format!("task {} ({})", work.id, work.agent);
             match work.state {
                 State::Merged => {}
@@ -200,17 +210,50 @@ impl Store {
                 _ => return Ok(Some(Wait::Later(name))),
             }
         }
-        if let Some(link) = self.link(t.id)? {
-            if link.relation == Relation::Verifies {
-                let work = self.current(link.task)?;
-                let name = format!("task {} ({})", work.id, work.agent);
-                return Ok(match work.state {
-                    State::Submitted | State::Merged => None,
-                    State::Canceled | State::Failed => {
-                        Some(Wait::Never(format!("{name} ended without a result")))
-                    }
-                    _ => Some(Wait::Later(name)),
-                });
+        if let Some(id) = verified {
+            let work = self.task(id)?;
+            let name = format!("task {} ({})", work.id, work.agent);
+            return Ok(match work.state {
+                State::Submitted | State::Merged => None,
+                State::Canceled | State::Failed => {
+                    Some(Wait::Never(format!("{name} ended without a result")))
+                }
+                _ => Some(Wait::Later(name)),
+            });
+        }
+        Ok(None)
+    }
+    /// Tasks that wait for each other and include `start`. A submission waits for its QA.
+    pub fn circle(&self, start: i64) -> Result<Option<Vec<i64>>> {
+        let next = |id: i64| -> Result<Vec<i64>> {
+            let t = self.task(id)?;
+            Ok(match t.state {
+                State::Queued => {
+                    let verified = self.link(id)?.filter(|l| l.relation == Relation::Verifies);
+                    let verified = verified.map(|l| l.task);
+                    let needs = self.needs(id)?.into_iter().filter(|n| Some(*n) != verified);
+                    needs
+                        .map(|n| Ok(self.current(n)?.id))
+                        .collect::<Result<_>>()?
+                }
+                State::Submitted => {
+                    let qa = self.linked(Relation::Verifies, id)?.into_iter();
+                    qa.filter(|q| q.state == State::Queued)
+                        .map(|q| q.id)
+                        .collect()
+                }
+                _ => Vec::new(),
+            })
+        };
+        let mut paths = vec![vec![start]];
+        while let Some(path) = paths.pop() {
+            for id in next(*path.last().context("empty path")?)? {
+                if id == start {
+                    return Ok(Some(path));
+                }
+                if !path.contains(&id) && path.len() < 32 {
+                    paths.push([path.as_slice(), &[id]].concat());
+                }
             }
         }
         Ok(None)

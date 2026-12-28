@@ -332,6 +332,13 @@ impl Host {
             }
             _ => None,
         };
+        if matches!(t.state, State::Queued | State::Submitted) {
+            if let Some(circle) = self.db.circle(t.id)? {
+                needs = Some(format!(
+                    "tasks {circle:?} wait for each other; cancel one of them"
+                ));
+            }
+        }
         if let Some(held) = self.held.get(&t.id) {
             needs = Some(held.why.clone());
         }

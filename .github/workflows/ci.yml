@@ -4,7 +4,8 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
+    # `main` accepts only commits that already passed on another branch.
+    branches: ['**']
     tags: ['v*']
   merge_group:
     types: [checks_requested]
@@ -15,7 +16,7 @@ permissions:
 
 concurrency:
   group: brigade-ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' }}
 
 jobs:
   format:

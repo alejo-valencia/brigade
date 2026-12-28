@@ -139,8 +139,8 @@ handoffs. It also checks that adaptive routing passes the selected model ID
 to the harness, learns from finished runs, and leaves over-budget tasks
 queued. Fixture executables run inside managed agent and gate terminals.
 
-The [Rust workspace workflow](../.github/workflows/ci.yml) checks pull
-requests to `main`, pushes to `main`, and merge-queue candidates. It checks
+The [Rust workspace workflow](../.github/workflows/ci.yml) checks every pushed
+branch, pull requests to `main`, and merge-queue candidates. It checks
 formatting once, then runs Clippy, the tests, and the release CLI (`--version`)
 on an Intel macOS runner. A `v*` tag also runs that suite on Apple Silicon. The
 gate requires every scheduled runner to pass. No provider account or secret is

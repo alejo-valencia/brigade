@@ -3,52 +3,149 @@
 <p align="center">
   <picture>
     <source media="(max-width: 640px)" srcset="docs/assets/brigade-portrait.svg">
-    <img src="docs/assets/brigade-cover.svg" alt="Brigade — Work in parallel. Stay in control.">
+    <img src="docs/assets/brigade-cover.svg" alt="Brigade. Work in parallel. Stay in control.">
   </picture>
 </p>
 
-# The Rust control plane for parallel, multi-harness coding teams.
+**A team of Copilot sessions in tmux that follows your written rules.**
 
 <p align="left">
   <a href="https://github.com/alejo-valencia/brigade/actions/workflows/ci.yml"><img alt="CI status on main" src="https://img.shields.io/github/actions/workflow/status/alejo-valencia/brigade/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;labelColor=253044"></a>
-  <a href="Cargo.toml"><img alt="Developer preview: v0.1.0" src="https://img.shields.io/badge/preview-v0.1.0-C4532E?style=flat-square&amp;labelColor=253044"></a>
-  <a href="rust-toolchain.toml"><img alt="Toolchain: stable Rust" src="https://img.shields.io/badge/Rust-stable-506477?style=flat-square&amp;logo=rust&amp;logoColor=white&amp;labelColor=253044"></a>
 </p>
 
-Open a folder of Git repositories, give the **Master Agent** a goal, and watch your team work from one terminal. Each worker gets an independent Git checkout with no remote. Step into a session to steer it, then detach while it keeps running.
+You talk with one main agent. It plans the work, starts the other agents, reads their reports, and tells you the result. Each agent is a normal Copilot session in its own tmux window. You can watch it and type in it at any time.
 
-**Supported today: macOS with GitHub Copilot CLI.** Linux, Windows and Claude Code are not supported yet.
+Brigade is small on purpose. It opens the terminals and carries the messages. Everything else is a rule in a text file: who checks a change, when it merges, and what it means for your other repositories. The agents decide how to follow the rules.
 
-**Use trusted repositories and harnesses.** This preview runs agents as your OS user. Separate Git stores are not an OS sandbox.
+> [!WARNING]
+> The agents can do everything on this computer that you can do, **without a question**. A rule is only text, so an agent can forget it or misunderstand it. Use Brigade only with repositories that you trust.
 
-**You define the workflow.** Choose the agents, their harnesses, and which tasks to start. Repositories stay independent unless you configure a rule that connects them.
+## Start
 
-## Get started
-
-**1. Install the CLI.** You need a Mac with Git, stable Rust, and the Xcode command line tools. Install [GitHub Copilot CLI](https://docs.github.com/en/copilot/concepts/agents/about-copilot-cli) and sign in.
-
-```sh
-git clone https://github.com/alejo-valencia/brigade.git
-cd brigade
-cargo install --locked --path crates/brigade
-```
-
-**2. Open your workspace.** In a terminal, change to the folder that contains the repositories you want to work on. The folder itself does not need to be a Git repository. Run:
+You need a Mac with Git, Rust, tmux and the [GitHub Copilot CLI](https://docs.github.com/en/copilot/concepts/agents/about-copilot-cli). Sign in with `copilot login`.
 
 ```sh
-brigade init
-brigade doctor
-brigade ui
+brew install tmux
+cargo install --locked --git https://github.com/alejo-valencia/brigade
 ```
 
-The wizard lets you choose repositories, a harness, and shared Markdown files. It writes `.brigade/` only after you approve the plan. The board starts the local host for you.
+Go to the folder that contains your repositories, or to one repository. Then run:
 
-For cost-aware model selection, supply an approved catalog with `brigade init --model-catalog models.yaml`. Run `brigade route <task>` to compare candidates without spending credits. See [adaptive model selection](docs/workspace.md#adaptive-model-selection) for setup and examples.
+```sh
+brigade
+```
 
-**3. Give your team a goal.** Press <kbd>a</kbd> to ask the Master Agent for a plan. Select a queued task and press <kbd>s</kbd> to start it. Press <kbd>Enter</kbd> to step into a live worker, or <kbd>Ctrl</kbd> + <kbd>]</kbd> to detach. Setup uses no model credits; live sessions use your provider account.
+The first time, Brigade creates the team files. After that, it opens tmux with the main agent and the list of agents:
 
-**4. Approve what is ready.** Set the test command of each repository with `brigade config gate <repo> -- <command>`. Brigade then tests every submission, gives it to QA before the merge, and returns rejected work to the developer. `brigade status` lists what needs you. Read a change with `brigade review <id> --diff` and approve it with `brigade merge <id> --commit <sha> --review <review-id>`. Brigade merges locally and never pushes. See [how a change reaches your branch](docs/workspace.md#how-a-change-reaches-your-branch).
+```text
+ ❯ Add discounts to the website.                      │ 0 main     open, 9.8 AIC
+                                                      │   Talks with the user, plans the work
+ The website change is in progress.                   │   and leads the team
+                                                      │
+ ❯ Message from web-dev:                              │ 1 web-dev  idle 2m, 14.2 AIC
+   Done: branch brigade/web-dev-1, commit 3f1c2ab.    │   Add child fares and group discounts
+   All 9 tests pass.                                  │   branch brigade/web-dev-1
+                                                      │
+ web-dev is finished. web-qa checks the change now.   │ 2 web-qa   working 40s, 3.1 AIC
+                                                      │   Check brigade/web-dev-1
+                                                      │   branch brigade/web-qa-1
+──────────────────────────────────────────────────────│
+❯                                                     │ ctrl+b 0-9: open an agent
+──────────────────────────────────────────────────────│ ctrl+b d: leave, the team continues
+```
 
-[Workspace guide](docs/workspace.md) · [Architecture and trust limits](docs/architecture.md) · [Brand portrait](docs/assets/brigade-portrait.svg)
+Write your goal to the main agent. Press <kbd>ctrl</kbd>+<kbd>b</kbd> and then a number to open an agent. Press <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>d</kbd> to leave. The team continues, and `brigade` brings you back.
+
+## Write your rules
+
+```text
+.brigade/
+  TEAM.md            the rules for everybody
+  agents/
+    main.md          the agent that you talk with
+    web-dev.md       one file for each agent
+    web-qa.md
+```
+
+`TEAM.md` starts with a short set of useful rules. Change all of them. For example:
+
+```markdown
+- A QA agent checks each code change before the merge. Text changes do not need this.
+- After a web feature merges, build the same feature for iOS.
+- Use a cheaper model for simple work.
+- Do not push, unless the user asked for it.
+```
+
+A change applies to each agent that starts after it. You can also ask the main agent to improve the rules or the team: these files are normal text for it too.
+
+## Describe your agents
+
+To add an agent, add a file. Its name is the name of the agent.
+
+```markdown
+---
+does: Builds and corrects the iOS app
+folder: ios
+worktree: true
+model: gpt-6.2-sol
+args: [--reasoning-effort, high]
+---
+- Use SwiftUI. Read docs/contract.md before you change a price.
+- Run the tests with `swift test`.
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `does` | One line for the list, so that you and the other agents know what this agent is for |
+| `folder` | Where it works, from the folder that contains `.brigade` |
+| `worktree` | `true` gives each new work its own Git worktree and branch. Then two agents do not overwrite each other's files |
+| `model` | A Copilot model. Without it, your Copilot settings decide |
+| `args` | More options for `copilot`, for example `--deny-tool=shell(git push)` |
+
+The text below the settings is for this agent only.
+
+## Commands
+
+You and the agents use the same commands.
+
+| Command | Result |
+| --- | --- |
+| `brigade` | Opens the team |
+| `brigade init` | Creates the team files, and starts nothing |
+| `brigade list` | Shows each agent, what it does, and its work now |
+| `brigade start web-dev "..."` | Opens a window for an agent and gives it work |
+| `brigade send web-dev "..."` | Sends a message. `brigade send user "..."` shows you a notification |
+| `brigade read web-dev` | Shows the screen of an agent |
+| `brigade stop web-dev` | Closes an agent. `brigade stop --all` closes the team |
+| `brigade log` | Shows the last messages |
+
+`brigade start` has three options:
+
+- `--model <name>` uses another model for this work.
+- `--at <branch or commit>` starts the checkout there. QA uses it to check the exact change in a clean folder.
+- `--continue` opens the last conversation and checkout of the agent again.
+
+## What Brigade does for the team
+
+- **It types messages into the terminal of an agent.** A busy agent reads a message during its work. If you type there, the message waits until your input line is free.
+- **It tells the team about silence.** If an agent stops and sends no message, the agent that gave it the work gets a note with the end of its screen.
+- **It keeps the work.** When an agent stops, its commits stay on its branch. Brigade removes a checkout only if it has no uncommitted files, and a branch only if it is merged or has no commits of its own.
+- **It gives each agent the rules as a part of its session.** They stay there when a long conversation is shortened.
+
+Brigade does not block anything: no required checks, no limits for files, and no credit limit. The list shows the AI credits (AIC) that each open agent used. Every session uses your Copilot plan.
+
+## Good to know
+
+- Supported now: macOS with the GitHub Copilot CLI. Tested with Copilot CLI 1.0.123 and tmux 3.8.
+- Brigade answers Copilot's question "Do you trust the files in this folder?" for the agents that it starts. You answer it for the main agent.
+- Copilot's command sandbox must be off, which is its default. With the sandbox, agents cannot reach tmux.
+- An earlier version enforced tests, QA, scopes and credit limits in code. It is still available as the tag [`strict-version`](https://github.com/alejo-valencia/brigade/tree/strict-version).
+
+## Work on Brigade
+
+```sh
+cargo test                                   # a robot plays Copilot in a private tmux server
+cargo test --test copilot -- --ignored       # the real Copilot CLI with a local model, no credits
+```
 
 Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

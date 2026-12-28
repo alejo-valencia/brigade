@@ -1,4 +1,4 @@
-name: Rust workspace
+name: CI
 
 on:
   pull_request:
@@ -42,27 +42,29 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install tmux
+        run: brew install tmux && tmux -V
       - name: Lint all targets
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Test the workspace
-        run: cargo test --locked --workspace
-      - name: Build and start the release CLI
-        run: cargo run --locked --release -p brigade -- --version
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Run a team of robots in tmux
+        run: cargo test --locked
+      - name: Build and start the release program
+        run: cargo run --locked --release -- --version
 
   copilot:
-    # The real Copilot CLI with a scripted local model: no account, no network, no credits. New CLI
-    # versions can change behavior, so this job informs and does not block.
+    # The real Copilot CLI with a local model: no account and no credits. New CLI versions can
+    # change behavior, so this job informs and does not block.
     name: Copilot CLI (offline)
     runs-on: macos-26-intel
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install the Copilot CLI
-        run: brew install --cask copilot-cli && copilot --version
-      - name: Run agents, attacks and cancellations
-        run: cargo test --locked -p brigade --test copilot -- --ignored --test-threads=2
+      - name: Install tmux and the Copilot CLI
+        run: brew install tmux && brew install --cask copilot-cli && copilot --version
+      - name: Run a team of real Copilot sessions
+        run: cargo test --locked --test copilot -- --ignored
 
   gate:
     name: Brigade CI gate

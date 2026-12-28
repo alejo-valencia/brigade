@@ -138,7 +138,7 @@ impl Stage {
     }
     #[track_caller]
     pub fn until(&self, what: &str, mut ready: impl FnMut() -> bool) {
-        let end = Instant::now() + Duration::from_secs(30);
+        let end = Instant::now() + Duration::from_secs(60);
         while !ready() {
             if Instant::now() > end {
                 let panes = self.tmux(&["list-panes", "-a", "-F", "#{pane_id} #{@agent}"]);

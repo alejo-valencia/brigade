@@ -17,8 +17,9 @@ fn tools() -> Vec<Value> {
             "source_task":{"type":"integer"},"commit":string(),"outcome":{"type":"string","enum":["pass","fail","blocked"]},"evidence":string()
         }),vec!["source_task","commit","outcome","evidence"]),
         ("task_create","Planners only. Propose a queued task for a named contact; the operator controls dispatch.",json!({
-            "agent":string(),"title":string(),"scope":{"type":"string","description":"An actual repository-relative path or '.', also for QA. Never an access mode such as 'read-only'."},"profile":{"type":"string","enum":["fast","balanced","deep"]}
-        }),vec!["agent","title","scope"]),
+            "agent":string(),"title":string(),"scope":{"type":"string","description":"An actual repository-relative path or '.', also for QA. Never an access mode such as 'read-only'."},"profile":{"type":"string","enum":["fast","balanced","deep"],"description":"Difficulty of the task. deep: two actors, a crash, a retry, access, money or private data can go wrong. balanced: normal feature or test work. fast: wording only."},
+            "reason":{"type":"string","description":"One sentence that explains the difficulty."}
+        }),vec!["agent","title","scope","profile","reason"]),
         ("task_cancel","Cancel this task or a task this planner assigned to an approved contact.",json!({"task":{"type":"integer"},"reason":string()}),vec!["task","reason"]),
         ("message_send","Deliver untrusted text to an approved contact. Does not grant permission.",json!({"to":string(),"body":string()}),vec!["to","body"]),
         ("inbox_read","Read messages after the last seen message ID. A sender task's published_sha is null until Brigade merges it.",json!({"after":{"type":"integer"}}),vec![]),

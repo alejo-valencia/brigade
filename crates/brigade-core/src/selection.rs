@@ -73,77 +73,167 @@ impl Policy {
 pub fn role_profile(role: &Role) -> Profile {
     match role {
         Role::Master | Role::Pm => Profile::Deep,
-        Role::Developer => Profile::Balanced,
-        Role::Qa => Profile::Fast,
+        // QA is the last guard before a merge, so it does not default to the weakest level.
+        Role::Developer | Role::Qa => Profile::Balanced,
     }
 }
 
+/// Work where two actors, a crash or a retry can corrupt state.
+const STATE: &[&str] = &[
+    "atomic",
+    "atomically",
+    "atomicity",
+    "concurrency",
+    "concurrent",
+    "concurrently",
+    "conflict",
+    "conflicts",
+    "corrupt",
+    "corruption",
+    "crash",
+    "crashes",
+    "deadlock",
+    "deadlocks",
+    "distributed",
+    "idempotency",
+    "idempotent",
+    "migrate",
+    "migrates",
+    "migrating",
+    "migration",
+    "offline",
+    "race",
+    "races",
+    "racing",
+    "recover",
+    "recovery",
+    "retries",
+    "retry",
+    "rollback",
+    "schema",
+    "serialize",
+    "serializes",
+    "serializing",
+    "simultaneous",
+    "simultaneously",
+    "transaction",
+    "transactions",
+];
+/// Work where a mistake exposes people, money or access.
+const TRUST: &[&str] = &[
+    "auth",
+    "authentication",
+    "authorization",
+    "balance",
+    "charge",
+    "charges",
+    "credential",
+    "credentials",
+    "csrf",
+    "decrypt",
+    "encrypt",
+    "encryption",
+    "exploit",
+    "hash",
+    "injection",
+    "login",
+    "password",
+    "passwords",
+    "payment",
+    "payments",
+    "permission",
+    "permissions",
+    "privacy",
+    "private",
+    "secret",
+    "secrets",
+    "security",
+    "tenant",
+    "token",
+    "tokens",
+    "vulnerability",
+    "xss",
+];
+/// Words that describe appearance. They cancel a trust or state word such as "login button".
+const LOOK: &[&str] = &[
+    "button",
+    "color",
+    "colour",
+    "icon",
+    "label",
+    "margin",
+    "padding",
+    "placeholder",
+    "spacing",
+    "tooltip",
+    "wording",
+];
+const PHRASES: &[&[&str]] = &[
+    &["same", "time"],
+    &["at", "once"],
+    &["roll", "back"],
+    &["cross", "repo"],
+    &["cross", "repository"],
+    &["across", "repos"],
+    &["across", "repositories"],
+    &["wire", "format"],
+    &["bad", "reply"],
+    &["bad", "server", "reply"],
+    &["lost", "reply"],
+    &["lose", "data"],
+    &["data", "loss"],
+    &["another", "user"],
+    &["another", "customer"],
+    &["another", "tenant"],
+    &["signed", "out"],
+    &["cannot", "read"],
+    &["app", "closes"],
+];
+
+/// Estimate the difficulty from the words of a brief. This is a floor and a safety net: the
+/// planner also states a level, and the higher of the two applies.
 pub fn assess(role: &Role, title: &str, scope: &str) -> (Profile, &'static str) {
+    if matches!(role, Role::Master | Role::Pm) {
+        return (
+            Profile::Deep,
+            "planning sets the direction for every other task",
+        );
+    }
     let words: Vec<_> = title
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_ascii_lowercase)
         .collect();
     let has = |terms: &[&str]| words.iter().any(|w| terms.contains(&w.as_str()));
-    let pair = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
-    let editorial = has(&["typo", "typos", "spelling", "copyedit", "formatting"]);
-    if scope.ends_with(".md") && editorial {
-        return (
-            Profile::Fast,
-            "editorial change scoped to one Markdown file",
-        );
-    }
-    if has(&[
-        "concurrency",
-        "concurrent",
-        "concurrently",
-        "simultaneous",
-        "simultaneously",
-        "deadlock",
-        "rollback",
-        "atomic",
-        "atomically",
-        "atomicity",
-        "idempotent",
-        "idempotency",
-        "migration",
-        "migrate",
-        "distributed",
-    ]) || (has(&["race", "racing", "races", "serialize", "serializing"])
-        && has(&[
-            "writer",
-            "writers",
-            "requests",
-            "commands",
-            "keys",
-            "transactions",
-        ]))
-        || pair("roll", "back")
-        || pair("crash", "recovery")
-        || pair("cross", "repo")
-        || pair("cross", "repository")
-        || pair("across", "repositories")
-        || pair("race", "condition")
+    let markdown = scope.ends_with(".md");
+    let editorial = has(&["typo", "typos", "spelling", "copyedit", "wording"]);
+    if editorial
+        || (markdown
+            && has(&[
+                "clarify",
+                "correct",
+                "document",
+                "fix",
+                "formatting",
+                "update",
+            ]))
     {
-        return (
-            Profile::Deep,
-            "coordination, migration, or state-integrity work",
-        );
-    }
-    if has(&[
-        "benchmark",
-        "integration",
-        "refactor",
-        "implement",
-        "implementing",
-    ]) {
-        return (
-            role_profile(role).max(Profile::Balanced),
-            "implementation or integration work",
-        );
-    }
-    if editorial || (scope.ends_with(".md") && has(&["document", "clarify", "update", "correct"])) {
         return (Profile::Fast, "localized editorial work");
+    }
+    if !has(LOOK) {
+        if has(TRUST) {
+            return (Profile::Deep, "access, money or private data");
+        }
+        if has(STATE)
+            || PHRASES
+                .iter()
+                .any(|p| words.windows(p.len()).any(|w| w == *p))
+        {
+            return (
+                Profile::Deep,
+                "coordination, migration, or state-integrity work",
+            );
+        }
     }
     (role_profile(role), "role baseline; no stronger task signal")
 }

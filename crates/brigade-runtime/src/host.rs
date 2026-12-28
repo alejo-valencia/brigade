@@ -12,6 +12,7 @@ use brigade_core::{
 };
 use serde_json::{json, Value};
 mod gate;
+mod review;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -50,6 +51,8 @@ pub(crate) struct Host {
     key: String,
     sessions: BTreeMap<i64, Session>,
     preparing: BTreeSet<i64>,
+    /// Runs that have used Brigade at least once. Before that, a failure says nothing about the model.
+    ready: BTreeSet<i64>,
     retiring: BTreeMap<i64, Instant>,
     checking: BTreeSet<i64>,
     gates: BTreeMap<i64, gate::GateSession>,
@@ -71,6 +74,7 @@ impl Host {
             key,
             sessions: BTreeMap::new(),
             preparing: BTreeSet::new(),
+            ready: BTreeSet::new(),
             retiring: BTreeMap::new(),
             checking: BTreeSet::new(),
             gates: BTreeMap::new(),
@@ -141,9 +145,13 @@ impl Host {
             .filter(|_| template.model == "auto")
         {
             let assessment = selection::assess(&agent.role, &t.title, &t.scope);
-            let history = self
-                .db
-                .model_history(t, driver.id(), t.profile.max(assessment.0))?;
+            let reviewed = agent.role == Role::Developer
+                && t.repo
+                    .as_ref()
+                    .is_some_and(|r| !self.cfg.reviewers(r).is_empty());
+            let history =
+                self.db
+                    .model_history(t, driver.id(), t.profile.max(assessment.0), reviewed)?;
             return Ok(selection::select(
                 policy, template, t.profile, assessment, &history, &t.agent,
             ));
@@ -234,6 +242,7 @@ impl Host {
                 title,
                 scope,
                 profile,
+                reason,
             } => {
                 ensure!(
                     matches!(a.role, Role::Master | Role::Pm)
@@ -257,22 +266,16 @@ impl Host {
                         < 32,
                     "planning limit reached"
                 );
-                Ok(json!({"id":self.add(Some(id),&agent,&title,&scope,profile)?,"state":"queued"}))
+                ensure!(
+                    !reason.trim().is_empty() && reason.len() <= 512,
+                    "explain the difficulty in one sentence (up to 512 bytes)"
+                );
+                let child = self.add(Some(id), &agent, &title, &scope, Some(profile))?;
+                self.db.event(child, "difficulty.stated", &reason)?;
+                Ok(json!({"id":child,"state":"queued"}))
             }
             Tool::TaskSubmit {} => self.submit(&t),
-            Tool::QaVerdict {
-                source_task,
-                commit,
-                outcome,
-                evidence,
-            } => {
-                ensure!(
-                    a.role == Role::Qa,
-                    "only an independent QA task may record a verdict"
-                );
-                self.db
-                    .qa_verdict(&t, source_task, &commit, outcome, &evidence)
-            }
+            Tool::QaVerdict { .. } => bail!("internal dispatch error"),
             Tool::TaskCancel { task, reason } => {
                 let target = self.db.task(task)?;
                 ensure!(
@@ -385,6 +388,7 @@ impl Host {
             self.db
                 .end_run(id, &format!("exit code {}", status.exit_code()))?;
             self.sessions.remove(&id);
+            self.ready.remove(&id);
             self.retiring.remove(&id);
         } else if self
             .retiring
@@ -508,8 +512,11 @@ impl Host {
             Request::Apply { settings } => self.apply(*settings, pid),
             Request::ModelCatalog { driver, policy } => {
                 let mut cfg = self.cfg.clone();
-                cfg.model_selection.insert(driver, policy);
-                self.apply(cfg, pid)
+                cfg.model_selection.insert(driver.clone(), policy);
+                let mut result = self.apply(cfg, pid)?;
+                let (active, pinned) = self.cfg.selection_scope(&driver);
+                result["selection"] = json!({"driver":driver,"active":active,"pinned":pinned});
+                Ok(result)
             }
             Request::Gate { repo, command } => {
                 let mut cfg = self.cfg.clone();
@@ -527,7 +534,7 @@ impl Host {
             Request::Status => {
                 let live:BTreeMap<_,_>=self.sessions.iter().map(|(id,r)|(*id,json!({"pid":r.pid,"attached":r.attached(),"elapsed_s":r.since.elapsed().as_secs(),"preview":r.tail()}))).collect();
                 Ok(
-                    json!({"workspace":self.ws.root,"agents":self.cfg.agents,"tasks":self.db.tasks()?,"live":live,"preparing":self.preparing}),
+                    json!({"workspace":self.ws.root,"agents":self.cfg.agents,"tasks":self.db.cards()?,"live":live,"preparing":self.preparing}),
                 )
             }
             Request::Add {
@@ -547,14 +554,8 @@ impl Host {
                     git::base(&self.ws.root.join(&spec.path), &spec.branch)? == commit,
                     "requested release commit is not the current target branch head"
                 );
-                let required = self
-                    .cfg
-                    .agents
-                    .iter()
-                    .filter(|(_, a)| a.role == Role::Qa && a.repo.as_deref() == Some(&repo))
-                    .map(|(id, _)| id.as_str())
-                    .collect();
-                self.db.release_evidence(&repo, &commit, &required)
+                self.db
+                    .release_evidence(&repo, &commit, &self.cfg.reviewers(&repo))
             }
             Request::Route { task } => {
                 if let Some(d) = self.db.recorded_decision(task)? {
@@ -567,9 +568,9 @@ impl Host {
                 );
                 Ok(json!({"task":task,"source":"preview","decision":self.choose(&t)?}))
             }
-            Request::Feedback { task, passed } => {
-                self.db.route_feedback(task, passed)?;
-                Ok(json!({"task":task,"passed":passed}))
+            Request::Feedback { task, outcome } => {
+                self.db.route_feedback(task, outcome)?;
+                Ok(json!({"task":task,"outcome":outcome}))
             }
             Request::Cancel { task, reason } => self.cancel(task, &reason),
             Request::Attach { task, cols, rows } => {
@@ -774,6 +775,18 @@ pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Re
             h.db.event(id, "policy.denied", "operator-only action")?;
             bail!("operator-only action")
         };
+        if h.ready.insert(id) {
+            h.db.event(id, "run.ready", "first request from the agent")?;
+        }
+        if let Tool::QaVerdict {
+            source_task,
+            commit,
+            outcome,
+            evidence,
+        } = call
+        {
+            return review::verdict(shared, h, id, source_task, &commit, outcome, &evidence);
+        }
         let res = h.tool(id, call);
         if let Err(e) = &res {
             h.db.event(id, "tool.rejected", &format!("{e:#}"))?;

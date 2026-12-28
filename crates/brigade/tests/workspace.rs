@@ -396,7 +396,7 @@ fn master_plans_two_runs_operator_takes_over_cancels_and_gates_exact_commit() {
     let task_record = store.task(approved).unwrap();
     let outcomes = || {
         store
-            .model_history(&task_record, "demo", task_record.profile)
+            .model_history(&task_record, "demo", task_record.profile, false)
             .unwrap()["fixture"]
     };
     assert_eq!(outcomes().failures, 1);
@@ -806,6 +806,256 @@ fn release_requires_finished_independent_passes_on_the_actual_merged_head() {
     assert!(!cli(root, &["release-check", "alpha", "--commit", &now])
         .status
         .success());
+}
+
+fn add(root: &Path, agent: &str, title: &str) -> i64 {
+    ok(root, &["add", agent, title])["id"].as_i64().unwrap()
+}
+impl Fixture {
+    /// Run agents of one harness with a function of this test binary, or any other program.
+    fn harness(&self, name: &str, agents: &[&str], args: &[&str], model: &str) {
+        let mut cfg = call(&self.ws, Request::Config).unwrap();
+        cfg["harnesses"][name] =
+            serde_json::json!({"program":std::env::current_exe().unwrap(),"args":args});
+        cfg["routing"][name] = serde_json::json!({"fast":{"model":model},"balanced":{"model":model},"deep":{"model":model}});
+        for agent in agents {
+            cfg["agents"][agent]["driver"] = name.into();
+        }
+        call(
+            &self.ws,
+            Request::Apply {
+                settings: Box::new(serde_json::from_value(cfg).unwrap()),
+            },
+        )
+        .unwrap();
+    }
+    /// A developer change that Brigade tested and merged.
+    fn merged(&self, title: &str) -> (i64, String) {
+        let root = &self.ws.root;
+        let id = ok(root, &["add", "alpha-dev", title, "--scope", "demo.txt"])["id"]
+            .as_i64()
+            .unwrap();
+        ok(root, &["start", &id.to_string()]);
+        self.finish(id, "submitted");
+        let sha = Store::open(&self.ws)
+            .unwrap()
+            .task(id)
+            .unwrap()
+            .sha
+            .unwrap();
+        let result = merge(root, id, &sha, &review(root, id));
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        (id, sha)
+    }
+    fn finish(&self, id: i64, state: &str) {
+        let line = cli(
+            &self.ws.root,
+            &["attach", &id.to_string(), "--line", "finish"],
+        );
+        assert!(line.status.success());
+        self.state(id, state, true);
+    }
+}
+
+#[test]
+fn the_most_recent_verdict_decides_a_release_and_the_board_shows_it() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let mut db = Store::open(&f.ws).unwrap();
+    let (dev, sha) = f.merged("Build feature");
+    let (first, second) = (
+        add(root, "alpha-qa", "Assessment that was planned first"),
+        add(root, "alpha-qa", "Assessment that was planned second"),
+    );
+    let mut judge = |id: i64, outcome, evidence| {
+        ok(root, &["start", &id.to_string()]);
+        let task = db.task(id).unwrap();
+        db.qa_verdict(&task, dev, &sha, outcome, evidence).unwrap();
+        f.finish(id, "done");
+        cli(root, &["release-check", "alpha", "--commit", &sha])
+    };
+    assert!(judge(second, QaOutcome::Pass, "no fault found")
+        .status
+        .success());
+    let denied = judge(first, QaOutcome::Fail, "data loss reproduced");
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("release denied"));
+    let text = String::from_utf8(cli(root, &["status"]).stdout).unwrap();
+    assert!(
+        text.contains("QA FAIL") && text.contains("QA pass"),
+        "{text}"
+    );
+    let board = ok(root, &["status", "--json"]);
+    let task = board["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == first)
+        .unwrap();
+    assert_eq!(
+        (&task["verdict"], &task["model"], &task["state"]),
+        (&"fail".into(), &"fixture".into(), &"done".into())
+    );
+    // The merge was not a success for the model that wrote the rejected code.
+    let task = db.task(dev).unwrap();
+    let history = db.model_history(&task, "demo", task.profile, true).unwrap()["fixture"];
+    assert_eq!((history.passes, history.failures), (0, 1));
+}
+
+#[test]
+fn qa_cannot_approve_files_that_it_changed() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let (dev, sha) = f.merged("Build feature");
+    f.harness(
+        "editing-qa",
+        &["alpha-qa"],
+        &["--ignored", "--exact", "editing_qa_fixture", "--nocapture"],
+        "m",
+    );
+    let qa = add(root, "alpha-qa", &format!("source={dev}"));
+    ok(root, &["start", &qa.to_string()]);
+    f.state(qa, "done", true);
+    let events = ok(root, &["events", &qa.to_string()]).to_string();
+    assert_eq!(
+        events
+            .matches("the tested files are not the submitted files")
+            .count(),
+        2,
+        "{events}"
+    );
+    // The agent restored the files, so its last verdict is about the submitted commit.
+    ok(root, &["release-check", "alpha", "--commit", &sha]);
+}
+#[test]
+#[ignore = "QA agent launched by qa_cannot_approve_files_that_it_changed"]
+fn editing_qa_fixture() {
+    let ws = workspace_from_env().unwrap();
+    let tool = |t| call(&ws, Request::Tool { call: t });
+    let brief = tool(Tool::TaskBrief {}).unwrap();
+    let source_task = brief["task"]["title"].as_str().unwrap()["source=".len()..]
+        .parse()
+        .unwrap();
+    let commit = brief["task"]["base"].as_str().unwrap().to_owned();
+    let pass = || {
+        tool(Tool::QaVerdict {
+            source_task,
+            commit: commit.clone(),
+            outcome: QaOutcome::Pass,
+            evidence: "my tests pass".into(),
+        })
+    };
+    let original = fs::read("demo.txt").unwrap();
+    fs::write("demo.txt", "changed until my test passes\n").unwrap();
+    assert!(pass().is_err());
+    git::config_commit(Path::new("."), &["demo.txt"], "Hide the edit in a commit").unwrap();
+    assert!(pass().is_err());
+    fs::write("demo.txt", original).unwrap();
+    pass().unwrap();
+    tool(Tool::TaskSubmit {}).unwrap();
+}
+
+#[test]
+fn failed_starts_are_not_evidence_against_a_model() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    // This program ends before it uses Brigade, like a provider with an expired login.
+    f.harness(
+        "ranked",
+        &["alpha-dev"],
+        &["--exact", "no_such_test", "{model}"],
+        "auto",
+    );
+    let catalog = root.join("catalog.yaml");
+    let write = |agent: &str| {
+        fs::write(&catalog, format!("models:\n  only: {{capability: deep, input_aic_per_million: 10, output_aic_per_million: 10}}\nworkload_estimates:\n  {agent}: {{tokens: {{input: 5000, output: 500}}, samples: 1, source: earlier run}}\n")).unwrap();
+        cli(
+            root,
+            &["config", "catalog", "ranked", catalog.to_str().unwrap()],
+        )
+    };
+    let unknown = write("alpha-develper");
+    assert!(!unknown.status.success());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("alpha-develper"));
+    assert!(write("alpha-dev").status.success());
+    let ended = |id: i64| {
+        until(|| {
+            let board = ok(root, &["status", "--json"]);
+            let task = &board["tasks"][0];
+            (task["id"] == id
+                && task["state"] == "failed"
+                && board["live"].get(id.to_string()).is_none())
+            .then_some(())
+        })
+    };
+    for _ in 0..4 {
+        let id = add(root, "alpha-dev", "Build the search page");
+        ok(root, &["start", &id.to_string()]);
+        ended(id);
+    }
+    // Runs that did use Brigade and then stopped are evidence, until the operator says otherwise.
+    f.harness(
+        "ranked",
+        &["alpha-dev"],
+        &[
+            "--ignored",
+            "--exact",
+            "selected_model_fixture",
+            "--nocapture",
+            "{model}",
+        ],
+        "auto",
+    );
+    let runs: Vec<_> = (0..3)
+        .map(|_| {
+            let id = add(root, "alpha-dev", "Build it, but exits before submission");
+            ok(root, &["start", &id.to_string()]);
+            ended(id);
+            id
+        })
+        .collect();
+    let next = add(root, "alpha-dev", "Build the search page").to_string();
+    let decision = || ok(root, &["route", &next])["decision"].clone();
+    assert_eq!(decision()["candidates"][0]["history"]["failures"], 3);
+    assert!(decision()["route"].is_null());
+    ok(root, &["feedback", &runs[0].to_string(), "ignore"]);
+    assert_eq!(decision()["candidates"][0]["history"]["failures"], 2);
+    assert_eq!(decision()["route"]["model"], "only");
+}
+
+#[test]
+fn an_inactive_catalog_is_reported() {
+    let f = Fixture::new();
+    let root = &f.ws.root;
+    let catalog = root.join("catalog.yaml");
+    fs::write(&catalog, "models:\n  named: {capability: deep, input_aic_per_million: 1, output_aic_per_million: 1}\n").unwrap();
+    let install = || {
+        cli(
+            root,
+            &["config", "catalog", "copilot", catalog.to_str().unwrap()],
+        )
+    };
+    assert!(install().stderr.is_empty());
+    ok(
+        root,
+        &[
+            "config",
+            "set",
+            "/routing/copilot/deep/model",
+            "pinned-model",
+        ],
+    );
+    let warned = install();
+    assert!(warned.status.success());
+    let text = String::from_utf8_lossy(&warned.stderr);
+    assert!(
+        text.contains("\"deep\"") && text.contains("pinned-model"),
+        "{text}"
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use brigade_core::config::{Profile, Settings, Workspace};
 use brigade_core::selection::Policy;
-use brigade_core::store::QaOutcome;
+use brigade_core::store::{Feedback, QaOutcome};
 use interprocess::local_socket::{prelude::*, Listener, ListenerOptions, Name, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -56,7 +56,7 @@ pub enum Request {
     },
     Feedback {
         task: i64,
-        passed: bool,
+        outcome: Feedback,
     },
     ReleaseCheck {
         repo: String,
@@ -128,7 +128,9 @@ pub enum Tool {
         agent: String,
         title: String,
         scope: String,
-        profile: Option<Profile>,
+        /// The planner's own estimate of the difficulty, and why.
+        profile: Profile,
+        reason: String,
     },
     TaskCancel {
         task: i64,

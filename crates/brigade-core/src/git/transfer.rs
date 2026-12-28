@@ -619,6 +619,26 @@ fn tracked_files(repo: &Path, sha: &str, checkout: &Path) -> Result<Vec<(PathBuf
         .collect()
 }
 
+/// Check that a worker still has the exact files of `sha`, using a trusted repository as the
+/// reference. No Git process reads the worker checkout, whose configuration is not trusted.
+pub fn verify_unchanged(source: &Path, sha: &str, checkout: &Path) -> Result<()> {
+    let lease = GateCheckout::temporary()?;
+    let clean = lease.path();
+    init(clean, sha, false)?;
+    let full = tempfile::tempfile()?;
+    export(source, sha, None, &full)?;
+    import_pack(clean, full)?;
+    git(clean, &["checkout", "--quiet", "--detach", sha])?;
+    check_materializable(clean)?;
+    for (path, expected) in tracked_files(clean, sha, clean)? {
+        ensure!(
+            evidence(checkout, &path).is_ok_and(|actual| actual == expected),
+            "{path:?} differs from commit {sha}; restore it and repeat the test"
+        );
+    }
+    Ok(())
+}
+
 /// Prepare the promotion pack and manifest before handing control to the gate.
 /// After executing test code, no Git process reads the gate's metadata or attributes.
 #[derive(Clone)]

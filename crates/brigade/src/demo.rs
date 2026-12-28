@@ -132,7 +132,7 @@ pub fn agent(config: &Path) -> Result<()> {
             .filter_map(Value::as_str)
             .filter(|id| brief["directory"][*id]["role"] == "developer")
         {
-            let proposed=client.tool("task_create",json!({"agent":agent,"title":format!("{}: {}",agent,task["title"].as_str().context("task title")?),"scope":"demo.txt"}))?;
+            let proposed=client.tool("task_create",json!({"agent":agent,"title":format!("{}: {}",agent,task["title"].as_str().context("task title")?),"scope":"demo.txt","profile":"fast","reason":"The demo writes one line"}))?;
             println!("Proposed task {} for {agent}", proposed["id"]);
         }
         client.tool("task_submit", json!({}))?;

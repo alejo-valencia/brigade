@@ -11,7 +11,7 @@ use std::{
 mod transfer;
 pub use transfer::{
     accept_submission, export_submission, prepare_task, test_commit, verify_snapshot,
-    verify_target, GateCheckout, Promotion,
+    verify_target, verify_unchanged, GateCheckout, Promotion,
 };
 
 pub const NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };

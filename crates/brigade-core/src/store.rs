@@ -1,18 +1,16 @@
 use crate::{
     config::{Agent, Profile, Route, Settings, Workspace},
     git::valid_scope,
-    selection::{Decision, Outcomes},
+    selection::Decision,
 };
 use anyhow::{ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, types::Type, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-    time::Duration,
-};
+use std::{fs, path::Path, time::Duration};
+
+mod review;
+pub use review::Feedback;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,6 +26,11 @@ impl QaOutcome {
             Self::Fail => "fail",
             Self::Blocked => "blocked",
         }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        [Self::Pass, Self::Fail, Self::Blocked]
+            .into_iter()
+            .find(|o| o.name() == s)
     }
 }
 
@@ -74,6 +77,35 @@ pub struct Task {
     pub sha: Option<String>,
 }
 
+/// A task as the board shows it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Card {
+    #[serde(flatten)]
+    pub task: Task,
+    pub model: Option<String>,
+    /// The verdict that this QA task recorded.
+    pub verdict: Option<QaOutcome>,
+}
+
+const TASK: &str =
+    "t.id,t.parent,t.agent,t.team,t.repo,t.title,t.scope,t.profile,t.state,t.base,t.sha";
+fn read_task(row: &Row<'_>) -> rusqlite::Result<Task> {
+    let bad = |e| rusqlite::Error::FromSqlConversionFailure(8, Type::Text, Box::new(e));
+    Ok(Task {
+        id: row.get(0)?,
+        parent: row.get(1)?,
+        agent: row.get(2)?,
+        team: row.get(3)?,
+        repo: row.get(4)?,
+        title: row.get(5)?,
+        scope: row.get(6)?,
+        profile: serde_json::from_str(&row.get::<_, String>(7)?).map_err(bad)?,
+        state: serde_json::from_value(Value::String(row.get(8)?)).map_err(bad)?,
+        base: row.get(9)?,
+        sha: row.get(10)?,
+    })
+}
+
 pub struct Store(Connection);
 impl Store {
     pub fn open(ws: &Workspace) -> Result<Self> {
@@ -90,6 +122,7 @@ impl Store {
           difficulty TEXT NOT NULL, decision TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS route_feedback(task INTEGER PRIMARY KEY REFERENCES runs(task),
           passed INTEGER NOT NULL CHECK(passed IN (0,1)));
+        CREATE TABLE IF NOT EXISTS run_exclusions(task INTEGER PRIMARY KEY REFERENCES runs(task));
         CREATE TABLE IF NOT EXISTS qa_verdicts(qa INTEGER PRIMARY KEY REFERENCES tasks(id),
           source INTEGER NOT NULL REFERENCES tasks(id), repo TEXT NOT NULL, sha TEXT NOT NULL,
           outcome TEXT NOT NULL CHECK(outcome IN ('pass','fail','blocked')), evidence TEXT NOT NULL);
@@ -131,19 +164,39 @@ impl Store {
         Ok(task)
     }
     pub fn task(&self, id: i64) -> Result<Task> {
-        self.0.query_row("SELECT id,parent,agent,team,repo,title,scope,profile,state,base,sha FROM tasks WHERE id=?",[id], |row|{
-            let profile:String=row.get(7)?;
-            let state:String=row.get(8)?;
-            let parse_err=|e|rusqlite::Error::FromSqlConversionFailure(8,rusqlite::types::Type::Text,Box::new(e));
-            Ok(Task{id:row.get(0)?,parent:row.get(1)?,agent:row.get(2)?,team:row.get(3)?,repo:row.get(4)?,
-                title:row.get(5)?,scope:row.get(6)?,profile:serde_json::from_str(&profile).map_err(parse_err)?,
-                state:serde_json::from_value(Value::String(state)).map_err(parse_err)?,base:row.get(9)?,sha:row.get(10)?})
-        }).optional()?.with_context(||format!("no task {id}"))
+        self.0
+            .query_row(
+                &format!("SELECT {TASK} FROM tasks t WHERE t.id=?"),
+                [id],
+                read_task,
+            )
+            .optional()?
+            .with_context(|| format!("no task {id}"))
     }
     pub fn tasks(&self) -> Result<Vec<Task>> {
-        let mut stmt = self.0.prepare("SELECT id FROM tasks ORDER BY id DESC")?;
-        let ids = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-        ids.map(|id| self.task(id?)).collect()
+        let mut stmt = self
+            .0
+            .prepare(&format!("SELECT {TASK} FROM tasks t ORDER BY t.id DESC"))?;
+        let rows = stmt.query_map([], read_task)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    /// Tasks with the facts an operator needs to judge them, newest first.
+    pub fn cards(&self) -> Result<Vec<Card>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {TASK},json_extract(r.route,'$.model'),v.outcome FROM tasks t
+             LEFT JOIN runs r ON r.task=t.id LEFT JOIN qa_verdicts v ON v.qa=t.id ORDER BY t.id DESC"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Card {
+                task: read_task(row)?,
+                model: row.get(11)?,
+                verdict: row
+                    .get::<_, Option<String>>(12)?
+                    .as_deref()
+                    .and_then(QaOutcome::parse),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
     pub fn start(
         &mut self,
@@ -213,162 +266,8 @@ impl Store {
             None => Ok(None),
         }
     }
-    pub fn model_history(
-        &self,
-        t: &Task,
-        driver: &str,
-        difficulty: Profile,
-    ) -> Result<BTreeMap<String, Outcomes>> {
-        // Count each assessed task once, not every gate attempt or post-submit process exit.
-        let mut stmt = self.0.prepare(
-            "WITH samples AS (
-            SELECT t.id,r.ended,json_extract(r.route,'$.model') AS model,
-              coalesce(f.passed, CASE WHEN t.state='merged' THEN 1
-                WHEN t.state IN ('submitted','canceled') AND
-                  (SELECT json_extract(e.detail,'$.code') FROM events e WHERE e.task=t.id
-                   AND e.kind='gate.exit' ORDER BY e.id DESC LIMIT 1) != 0 THEN 0
-                WHEN t.state='failed' AND EXISTS (SELECT 1 FROM events e WHERE e.task=t.id
-                  AND e.kind='run.ended' AND e.detail GLOB 'exit code *')
-                  AND NOT EXISTS (SELECT 1 FROM events e WHERE e.task=t.id AND e.kind='submitted')
-                THEN 0 END) AS passed
-            FROM tasks t JOIN runs r ON r.task=t.id
-            LEFT JOIN route_decisions d ON d.task=t.id LEFT JOIN route_feedback f ON f.task=t.id
-            WHERE t.agent=? AND t.repo IS ? AND r.driver=? AND r.ended IS NOT NULL
-              AND coalesce(d.difficulty,t.profile)=?)
-            SELECT model,passed FROM samples WHERE passed IS NOT NULL AND model!='auto'
-            ORDER BY ended DESC,id DESC LIMIT 64",
-        )?;
-        let rows = stmt.query_map(
-            params![t.agent, t.repo, driver, serde_json::to_string(&difficulty)?],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
-        )?;
-        let mut history = BTreeMap::new();
-        for row in rows {
-            let (name, passed) = row?;
-            let outcome: &mut Outcomes = history.entry(name).or_default();
-            if passed {
-                outcome.passes += 1
-            } else {
-                outcome.failures += 1
-            }
-        }
-        Ok(history)
-    }
-    pub fn route_feedback(&mut self, id: i64, passed: bool) -> Result<()> {
-        let tx = self.0.transaction()?;
-        let eligible:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM runs r JOIN tasks t ON t.id=r.task
-          WHERE r.task=? AND r.ended IS NOT NULL AND t.state IN ('merged','done','failed','canceled')
-          AND json_extract(r.route,'$.model')!='auto')",[id],|r| r.get(0))?;
-        ensure!(
-            eligible,
-            "feedback requires a finished task with a recorded named model"
-        );
-        tx.execute(
-            "INSERT INTO route_feedback(task,passed) VALUES(?,?)
-          ON CONFLICT(task) DO UPDATE SET passed=excluded.passed",
-            params![id, passed],
-        )?;
-        audit(
-            &tx,
-            id,
-            "route.feedback",
-            if passed { "pass" } else { "fail" },
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
     pub fn target_baseline(&self, id: i64) -> Result<String> {
         self.0.query_row("SELECT stamp FROM target_baselines WHERE task=?",[id],|r|r.get(0)).optional()?.context("missing isolated target baseline; start a new task and keep the legacy checkout for inspection")
-    }
-    /// The host first verifies that the caller is a running QA agent. A verdict is
-    /// immutable; a new assessment requires a new independently dispatched QA task.
-    pub fn qa_verdict(
-        &mut self,
-        qa: &Task,
-        source: i64,
-        sha: &str,
-        outcome: QaOutcome,
-        evidence: &str,
-    ) -> Result<Value> {
-        let dev = self.task(source)?;
-        ensure!(
-            dev.state == State::Merged
-                && dev.repo.is_some()
-                && dev.repo == qa.repo
-                && dev.agent != qa.agent
-                && dev.sha.as_deref() == Some(sha)
-                && qa.base.as_deref() == Some(sha),
-            "QA verdict must match a merged task in this repository and the QA checkout base"
-        );
-        ensure!(
-            !evidence.trim().is_empty() && evidence.len() <= 4096,
-            "supply 1 to 4096 bytes of test evidence"
-        );
-        let tx = self.0.transaction()?;
-        ensure!(
-            tx.execute(
-                "INSERT INTO qa_verdicts(qa,source,repo,sha,outcome,evidence)
-            VALUES(?,?,?,?,?,?) ON CONFLICT(qa) DO NOTHING",
-                params![qa.id, source, dev.repo, sha, outcome.name(), evidence]
-            )? == 1,
-            "QA task already recorded a verdict"
-        );
-        let record = json!({"qa":qa.id,"source":source,"repo":dev.repo,"sha":sha,"outcome":outcome.name(),"evidence":evidence});
-        audit(&tx, qa.id, "qa.verdict", &record.to_string())?;
-        tx.commit()?;
-        Ok(record)
-    }
-    pub fn release_evidence(
-        &self,
-        repo: &str,
-        sha: &str,
-        required: &BTreeSet<&str>,
-    ) -> Result<Value> {
-        ensure!(
-            !required.is_empty(),
-            "no required QA agent configured for {repo}"
-        );
-        let source: i64 = self
-            .0
-            .query_row(
-                "SELECT id FROM tasks WHERE repo=? AND sha=? AND state='merged'
-            ORDER BY id DESC LIMIT 1",
-                params![repo, sha],
-                |r| r.get(0),
-            )
-            .optional()?
-            .context("not a Brigade-published commit for this repository")?;
-        let mut stmt = self.0.prepare(
-            "SELECT t.agent,t.id,t.state,v.outcome,v.evidence FROM qa_verdicts v
-            JOIN tasks t ON t.id=v.qa WHERE v.source=? AND v.repo=? AND v.sha=? ORDER BY t.id DESC",
-        )?;
-        let mut latest = BTreeMap::new();
-        for row in stmt.query_map(params![source, repo, sha], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })? {
-            let (agent, id, state, outcome, evidence) = row?;
-            latest
-                .entry(agent)
-                .or_insert((id, state, outcome, evidence));
-        }
-        let mut approvals = Vec::new();
-        for &agent in required {
-            let (id, state, outcome, evidence) = latest
-                .get(agent)
-                .with_context(|| format!("missing QA verdict from {agent} for {sha}"))?;
-            ensure!(
-                state == "done" && outcome == "pass",
-                "QA {agent} task {id} is {state} with verdict {outcome}; release denied"
-            );
-            approvals.push(json!({"agent":agent,"task":id,"outcome":outcome,"evidence":evidence}));
-        }
-        Ok(json!({"repo":repo,"commit":sha,"source_task":source,"qa":approvals,"ready":true}))
     }
     pub fn change(
         &mut self,

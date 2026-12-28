@@ -3,7 +3,7 @@ use crate::selection::Policy;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Component, Path, PathBuf},
@@ -121,7 +121,6 @@ impl Workspace {
 #[serde(try_from = "String", into = "String")]
 pub enum Driver {
     Copilot,
-    Claude,
     Demo,
     Custom(String),
 }
@@ -129,7 +128,6 @@ impl Driver {
     pub fn id(&self) -> &str {
         match self {
             Self::Copilot => "copilot",
-            Self::Claude => "claude",
             Self::Demo => "demo",
             Self::Custom(s) => s,
         }
@@ -145,7 +143,7 @@ impl TryFrom<String> for Driver {
     fn try_from(s: String) -> std::result::Result<Self, Self::Error> {
         Ok(match s.as_str() {
             "copilot" => Self::Copilot,
-            "claude" => Self::Claude,
+            "claude" => return Err("Claude Code is not supported yet; use copilot".into()),
             "demo" => Self::Demo,
             _ if label(&s) => Self::Custom(s),
             _ => return Err("invalid harness ID".into()),
@@ -322,20 +320,13 @@ impl Settings {
             },
         );
         let mut routing = BTreeMap::new();
-        for name in ["demo", "copilot", "claude"] {
+        for name in ["demo", "copilot"] {
             let mut profiles = BTreeMap::new();
-            for (p, model) in [("fast", "haiku"), ("balanced", "sonnet"), ("deep", "opus")] {
+            for p in ["fast", "balanced", "deep"] {
                 profiles.insert(
                     p.into(),
                     Route {
-                        model: (if name == "claude" {
-                            model
-                        } else if name == "demo" {
-                            "fixture"
-                        } else {
-                            "auto"
-                        })
-                        .into(),
+                        model: if name == "demo" { "fixture" } else { "auto" }.into(),
                         effort: None,
                         context: (name == "copilot").then(|| {
                             if p == "deep" {
@@ -384,6 +375,26 @@ impl Settings {
             .get(d)
             .and_then(|r| r.get(p))
             .with_context(|| format!("no route for {d}/{p}"))
+    }
+    /// QA agents that judge every change in a repository.
+    pub fn reviewers(&self, repo: &str) -> BTreeSet<&str> {
+        self.agents
+            .iter()
+            .filter(|(_, a)| a.role == Role::Qa && a.repo.as_deref() == Some(repo))
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+    /// Profiles of one driver that a catalog controls, and those pinned to a named model.
+    pub fn selection_scope(&self, driver: &str) -> (Vec<&str>, BTreeMap<&str, &str>) {
+        let routes = self.routing.get(driver).into_iter().flatten();
+        let (auto, pinned): (Vec<_>, Vec<_>) = routes.partition(|(_, r)| r.model == "auto");
+        (
+            auto.into_iter().map(|(p, _)| p.as_str()).collect(),
+            pinned
+                .into_iter()
+                .map(|(p, r)| (p.as_str(), r.model.as_str()))
+                .collect(),
+        )
     }
     pub fn effective_route(&self, driver: &Driver, profile: &Profile) -> Result<Route> {
         let mut route = self.route(driver, profile)?.clone();
@@ -448,12 +459,20 @@ impl Settings {
             );
         }
         for (name, policy) in &self.model_selection {
-            ensure!(matches!(name.as_str(), "copilot" | "claude")
+            ensure!(name == "copilot"
                 || self.harnesses.get(name).is_some_and(|h| h.args.iter().any(|a| a=="{model}")),
-                "model selection needs a native driver or a custom harness with a {{model}} argument: {name}");
+                "model selection needs Copilot or a custom harness with a {{model}} argument: {name}");
             policy
                 .validate()
                 .with_context(|| format!("model selection for {name}"))?;
+            for agent in policy.workload_estimates.keys() {
+                ensure!(
+                    self.agents
+                        .get(agent)
+                        .is_some_and(|a| a.driver.id() == name),
+                    "workload estimate names {agent:?}, which is not a {name} agent"
+                );
+            }
         }
         for (id, a) in &self.agents {
             ensure!(label(id) && label(&a.team), "invalid agent/team name: {id}");

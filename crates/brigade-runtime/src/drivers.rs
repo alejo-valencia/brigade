@@ -53,8 +53,12 @@ pub fn launch(
                 "--model",
                 &route.model,
             ]);
-            if matches!(agent.role, Role::Master | Role::Pm) {
-                c.args(["--deny-tool=shell", "--deny-tool=write"]);
+            match agent.role {
+                Role::Master | Role::Pm => {
+                    c.args(["--deny-tool=shell", "--deny-tool=write"]);
+                }
+                Role::Qa => c.arg("--deny-tool=write"),
+                Role::Developer => {}
             }
             if let Some(v) = &route.effort {
                 c.args(["--reasoning-effort", v]);
@@ -68,27 +72,6 @@ pub fn launch(
                 "-i",
                 &brief,
             ]);
-            c
-        }
-        Driver::Claude => {
-            let mut c = CommandBuilder::new("claude");
-            c.args(["--strict-mcp-config", "--mcp-config"]);
-            c.arg(mcp.as_os_str());
-            c.args([
-                "--model",
-                &route.model,
-                "--disallowedTools",
-                "Bash(git push:*)",
-                "Bash(gh pr merge:*)",
-            ]);
-            if matches!(agent.role, Role::Master | Role::Pm) {
-                c.args(["--tools", ""]);
-            }
-            if let Some(v) = &route.effort {
-                c.args(["--effort", v]);
-            }
-            c.arg("--");
-            c.arg(&brief);
             c
         }
         Driver::Demo => {

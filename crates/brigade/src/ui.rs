@@ -1,7 +1,7 @@
 use anyhow::{ensure, Context, Result};
 use brigade_core::{
     config::{Agent, Workspace},
-    store::Task,
+    store::{Card, QaOutcome},
 };
 use brigade_runtime::ipc::{call, Request};
 use crossterm::{
@@ -28,22 +28,34 @@ use std::{
 #[derive(Deserialize)]
 struct Board {
     agents: BTreeMap<String, Agent>,
-    tasks: Vec<Task>,
+    tasks: Vec<Card>,
     live: BTreeMap<i64, Value>,
 }
 fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
-fn row(t: &Task) -> String {
+/// A finished QA task shows what it decided. "Done" alone hides a failed check.
+fn state(c: &Card) -> String {
+    match c.verdict {
+        Some(QaOutcome::Pass) => "QA pass".into(),
+        Some(QaOutcome::Fail) => "QA FAIL".into(),
+        Some(QaOutcome::Blocked) => "QA blocked".into(),
+        None => format!("{:?}", c.task.state),
+    }
+}
+fn row(c: &Card) -> String {
+    let t = &c.task;
     format!(
-        "{:<5} {:<11} {:<16} {:<10} {}",
+        "{:<5} {:<11} {:<16} {:<10} {:<16} {}",
         t.id,
-        format!("{:?}", t.state),
+        state(c),
         t.agent,
         t.repo.as_deref().unwrap_or("-"),
+        c.model.as_deref().unwrap_or("-"),
         clean(&t.title)
     )
 }
+const COLUMNS: &str = "ID    STATE       AGENT            REPO       MODEL            GOAL";
 pub fn print_status(v: Value) -> Result<()> {
     let b: Board = serde_json::from_value(v)?;
     println!(
@@ -53,10 +65,7 @@ pub fn print_status(v: Value) -> Result<()> {
     if b.tasks.is_empty() {
         println!("No tasks. Use `brigade ask` or `brigade add`.");
     } else {
-        println!(
-            "{:<5} {:<11} {:<16} {:<10} GOAL",
-            "ID", "STATE", "AGENT", "REPO"
-        );
+        println!("{COLUMNS}");
         for t in &b.tasks {
             println!("{}", row(t));
         }
@@ -70,6 +79,7 @@ pub fn resolve_live(ws: &Workspace, agent: &str) -> Result<i64> {
     let b: Board = serde_json::from_value(call(ws, Request::Status)?)?;
     b.tasks
         .iter()
+        .map(|c| &c.task)
         .find(|t| t.agent == agent && b.live.contains_key(&t.id))
         .map(|t| t.id)
         .context("agent has no live session")
@@ -281,22 +291,23 @@ pub fn board(ws: &Workspace) -> Result<()> {
         let pos = board
             .tasks
             .iter()
-            .position(|t| Some(t.id) == selected)
+            .position(|c| Some(c.task.id) == selected)
             .unwrap_or(0);
-        selected = board.tasks.get(pos).map(|t| t.id);
+        selected = board.tasks.get(pos).map(|c| c.task.id);
         let mut state = ListState::default().with_selected(selected.map(|_| pos));
         term.draw(|f|{
             let a=Layout::vertical([Constraint::Length(3),Constraint::Min(3),Constraint::Length(3),Constraint::Length(2)]).split(f.area());
             let agents=board.agents.iter().map(|(id,agent)|{
-                let state=if board.tasks.iter().any(|t|&t.agent==id && board.live.contains_key(&t.id)){"live"}else{"idle"};
+                let state=if board.tasks.iter().any(|c|&c.task.agent==id && board.live.contains_key(&c.task.id)){"live"}else{"idle"};
                 format!("{}/{} ({state})",agent.team,id)
             }).collect::<Vec<_>>().join("   ");
             f.render_widget(Paragraph::new(agents).wrap(Wrap{trim:false}).block(Block::default().title("Brigade | teams and agents")),a[0]);
             if board.tasks.is_empty(){f.render_widget(Paragraph::new("No tasks yet. Press a to give the Master Agent a goal."),a[1]);}
             else{let items=board.tasks.iter().map(|t|ListItem::new(row(t))).collect::<Vec<_>>();
-                f.render_stateful_widget(List::new(items).block(Block::default().title("ID    STATE       AGENT            REPO       GOAL")).highlight_style(Style::default().add_modifier(Modifier::REVERSED)),a[1],&mut state);}
+                f.render_stateful_widget(List::new(items).block(Block::default().title(COLUMNS)).highlight_style(Style::default().add_modifier(Modifier::REVERSED)),a[1],&mut state);}
             let detail=if notice.is_empty(){
-                board.tasks.get(pos).map(|t|{
+                board.tasks.get(pos).map(|c|{
+                    let t=&c.task;
                     let preview=board.live.get(&t.id).and_then(|v|v["preview"].as_str()).unwrap_or("");
                     format!("Scope: {}   Profile: {:?}   Commit: {}\n{}",t.scope,t.profile,t.sha.as_deref().unwrap_or("-"),clean(preview))
                 }).unwrap_or_default()
@@ -340,10 +351,10 @@ pub fn board(ws: &Workspace) -> Result<()> {
         notice.clear();
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => break,
-            KeyCode::Up => selected = board.tasks.get(pos.saturating_sub(1)).map(|t| t.id),
+            KeyCode::Up => selected = board.tasks.get(pos.saturating_sub(1)).map(|c| c.task.id),
             KeyCode::Down => {
-                if let Some(t) = board.tasks.get(pos + 1) {
-                    selected = Some(t.id)
+                if let Some(c) = board.tasks.get(pos + 1) {
+                    selected = Some(c.task.id)
                 }
             }
             KeyCode::Char('a') => edit = Some((Prompt::Goal, String::new())),

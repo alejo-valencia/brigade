@@ -3,6 +3,7 @@ mod ui;
 use anyhow::{bail, ensure, Context, Result};
 use brigade_core::config::{Driver, Profile, Settings, Workspace};
 use brigade_core::selection::Policy;
+use brigade_core::store::Feedback;
 use brigade_runtime::{
     daemon,
     ipc::{self, Request},
@@ -143,7 +144,6 @@ enum Action {
 #[derive(Clone, ValueEnum)]
 enum Native {
     Copilot,
-    Claude,
     Demo,
 }
 #[derive(Clone, ValueEnum)]
@@ -156,6 +156,8 @@ enum Tier {
 enum Outcome {
     Pass,
     Fail,
+    /// The run says nothing about the model, for example an expired login.
+    Ignore,
 }
 impl From<Tier> for Profile {
     fn from(v: Tier) -> Self {
@@ -213,15 +215,6 @@ fn prompt(question: &str) -> Result<String> {
     );
     Ok(text.trim().into())
 }
-fn installed(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
-        dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
-            .is_file()
-    })
-}
 fn read_catalog(file: &Path) -> Result<Policy> {
     let mut input = String::new();
     if file == Path::new("-") {
@@ -246,26 +239,17 @@ fn setup(
             "interactive approval required; use --yes for scripted setup"
         );
     }
-    let default = if installed("copilot") || !installed("claude") {
-        "copilot"
-    } else {
-        "claude"
-    };
     let driver = match chosen {
         Some(Native::Copilot) => Driver::Copilot,
-        Some(Native::Claude) => Driver::Claude,
         Some(Native::Demo) => Driver::Demo,
         None => {
             let answer = if yes {
                 String::new()
             } else {
-                prompt(&format!(
-                    "Primary harness: copilot, claude, or demo [{default}]?"
-                ))?
+                prompt("Primary harness: copilot, or demo for offline agents [copilot]?")?
             };
-            match if answer.is_empty() { default } else { &answer } {
-                "copilot" => Driver::Copilot,
-                "claude" => Driver::Claude,
+            match answer.as_str() {
+                "" | "copilot" => Driver::Copilot,
                 "demo" => Driver::Demo,
                 _ => bail!("unknown harness"),
             }
@@ -345,6 +329,10 @@ fn setup(
 
 fn execute() -> Result<()> {
     let cli = Cli::parse();
+    ensure!(
+        cfg!(target_os = "macos"),
+        "Brigade supports macOS only in this version"
+    );
     let cwd = match &cli.workspace {
         Some(p) => p.clone(),
         None => std::env::current_dir()?,
@@ -455,7 +443,11 @@ fn execute() -> Result<()> {
         Action::Route { task } => Request::Route { task },
         Action::Feedback { task, outcome } => Request::Feedback {
             task,
-            passed: matches!(outcome, Outcome::Pass),
+            outcome: match outcome {
+                Outcome::Pass => Feedback::Pass,
+                Outcome::Fail => Feedback::Fail,
+                Outcome::Ignore => Feedback::Ignore,
+            },
         },
         Action::Reindex => Request::Reindex,
         Action::Knowledge { cmd } => match cmd {
@@ -504,7 +496,15 @@ fn execute() -> Result<()> {
         #[cfg(windows)]
         Action::ManagedChild { .. } => unreachable!(),
     };
-    output(ipc::call(&ws, req)?, cli.json)
+    let result = ipc::call(&ws, req)?;
+    if let Some(selection) = result.get("selection") {
+        let pinned = selection["pinned"].as_object().into_iter().flatten();
+        for (profile, model) in pinned {
+            eprintln!("warning: the catalog is not used for {profile:?}; that profile is pinned to {model}. Set /routing/{}/{profile}/model to auto to use it.",
+                selection["driver"].as_str().unwrap_or("driver"));
+        }
+    }
+    output(result, cli.json)
 }
 fn output(v: Value, compact: bool) -> Result<()> {
     if compact {

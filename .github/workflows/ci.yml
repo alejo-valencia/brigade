@@ -33,7 +33,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, macos-26-intel]
+        # Apple Silicon runners often wait for a long time, so only releases need them.
+        os: ${{ fromJSON(github.ref_type == 'tag' && '["macos-26-intel","macos-26"]' || '["macos-26-intel"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:

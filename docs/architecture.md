@@ -142,8 +142,9 @@ queued. Fixture executables run inside managed agent and gate terminals.
 The [Rust workspace workflow](../.github/workflows/ci.yml) checks pull
 requests to `main`, pushes to `main`, and merge-queue candidates. It checks
 formatting once, then runs Clippy, the tests, and the release CLI (`--version`)
-on Apple Silicon and Intel macOS runners. The gate requires both to pass. No
-provider account or secret is needed.
+on an Intel macOS runner. A `v*` tag also runs that suite on Apple Silicon. The
+gate requires every scheduled runner to pass. No provider account or secret is
+needed.
 
 The `main` branch accepts a commit only if the **`Brigade CI gate`** check from
 GitHub Actions passed on it. This single check reports

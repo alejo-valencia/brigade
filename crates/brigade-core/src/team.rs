@@ -1,5 +1,5 @@
 //! Changes to the team: suggested by the master, or made by the operator with a command.
-use crate::config::{Agent, MergeTrigger, Role, Settings, Workspace};
+use crate::config::{label, Agent, MergeTrigger, Role, Settings, Workspace};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,6 +90,19 @@ impl Settings {
     }
 }
 impl TeamChange {
+    /// People and agents write "ios-dev.md" for the instructions named "ios-dev".
+    pub fn normalized(mut self) -> Self {
+        let plain = |name: &str| name.strip_suffix(".md").unwrap_or(name).to_owned();
+        for member in self.agents.values_mut() {
+            member.instructions = member.instructions.as_deref().map(plain);
+        }
+        self.instructions = self
+            .instructions
+            .into_iter()
+            .map(|(name, text)| (plain(&name), text))
+            .collect();
+        self
+    }
     /// Check a suggestion without saving anything.
     pub fn check(&self, ws: &Workspace, current: &Settings) -> Result<()> {
         let mut next = current.with_team(self)?;
@@ -102,6 +115,12 @@ impl TeamChange {
             {
                 agent.instructions = None;
             }
+        }
+        for name in self.instructions.keys() {
+            ensure!(
+                label(name),
+                "invalid instruction name {name:?}; use letters, digits, - and _"
+            );
         }
         ensure!(
             self.instructions

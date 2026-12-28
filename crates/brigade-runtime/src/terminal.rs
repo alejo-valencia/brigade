@@ -238,13 +238,15 @@ impl Session {
         Ok(())
     }
     /// Learn about new processes of this run, so that they stay known if their parent ends.
-    pub fn observe(&mut self) -> Result<()> {
+    /// Returns true about one time each second, when it really looked.
+    pub fn observe(&mut self) -> Result<bool> {
         #[cfg(unix)]
         if self.observed.elapsed() >= Duration::from_secs(1) {
             self.observed = Instant::now();
             self.tree.refresh()?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
     pub fn exited(&mut self) -> Result<Option<portable_pty::ExitStatus>> {
         if self.confirm_at.is_some_and(|t| Instant::now() >= t) {

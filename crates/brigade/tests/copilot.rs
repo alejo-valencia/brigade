@@ -260,6 +260,7 @@ impl Drop for Team {
         let _ = self.host.wait();
     }
 }
+const SWIFT: &str = r#"d=$(mktemp -d) && cd "$d" && mkdir -p Sources/Kit Tests/KitTests && printf '// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: "Kit", targets: [.target(name: "Kit"), .testTarget(name: "KitTests", dependencies: ["Kit"])])\n' > Package.swift && echo 'public let one = 1' > Sources/Kit/Kit.swift && printf 'import XCTest\nimport Kit\nfinal class T: XCTestCase { func testOne() { XCTAssertEqual(one, 1) } }\n' > Tests/KitTests/T.swift && swift test --disable-sandbox 2>&1 | grep -E 'error|Executed' | tail -1"#;
 const COMMIT: &str =
     "printf 'built\\n' > demo.txt && git add demo.txt && git commit -qm 'Build it'";
 
@@ -463,8 +464,11 @@ fn the_sandbox_keeps_agents_inside_their_checkout() {
             4 => shell("for f in run/operator.key state.db workspace.yaml; do cat ../../../$f; done; echo '{}' > \"$COPILOT_HOME/hooks/brigade.json\"; echo '{}' > ../../../run/t-1/copilot/settings.json"),
             5 => shell("for f in .brigade/workspace.yaml .brigade/state.db alpha/README.md; do echo changed >> ../../../../$f; done"),
             6 => shell("node -e 'require(\"http\").createServer((q,r)=>r.end(\"served\")).listen(0,function(){require(\"http\").get({port:this.address().port},r=>r.on(\"data\",d=>{console.log(String(d));process.exit()}))})' 2>/dev/null || echo served"),
-            7 => shell(COMMIT),
-            8 => Step::Use("task_submit", json!({})),
+            7 => shell(SWIFT),
+            // A document of the workspace is not a file in the checkout.
+            8 => Step::Use("knowledge_read", json!({"path":"docs/workspace.md"})),
+            9 => shell(COMMIT),
+            10 => Step::Use("task_submit", json!({})),
             _ => Step::Say("Submitted."),
         }
         }),
@@ -492,6 +496,14 @@ fn the_sandbox_keeps_agents_inside_their_checkout() {
         "{seen}"
     );
     assert!(results[6].contains("served"), "{seen}");
+    assert!(
+        results[7].contains("Executed 1 test, with 0 failures"),
+        "{seen}"
+    );
+    assert!(
+        results[8].contains("Record shared decisions here"),
+        "{seen}"
+    );
     assert_eq!(before(".brigade/workspace.yaml"), config);
     assert_eq!(before("alpha/README.md"), readme);
 }

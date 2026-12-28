@@ -72,7 +72,10 @@ pub fn launch(ws: &Workspace, run: &Launch<'_>) -> Result<(CommandBuilder, TempP
             c.args(rules.allow.iter().map(|r| format!("--allow-tool={r}")));
             c.arg("--excluded-tools");
             c.args(HIDDEN_TOOLS);
-            if rules.sandbox.is_some() {
+            if agent.role.plans() {
+                // Planners have no shell and cannot write. The hook limits what they read.
+                c.arg("--allow-all-paths");
+            } else if rules.sandbox.is_some() {
                 // The operating system enforces the file rules, so Copilot does not need to guess
                 // paths from the text of a command and stop for a question.
                 c.args(["--allow-all-paths", "--allow-all-urls"]);

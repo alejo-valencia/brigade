@@ -11,7 +11,12 @@ fn read(event: &str, d: &Value) -> HookCall {
     let number = |v: &Value| v.as_u64().unwrap_or_default();
     let args = &d["toolArgs"];
     let mut paths = Vec::new();
-    for key in ["path", "file_path", "new_path", "paths"] {
+    // Tools of MCP servers are named "server-tool". Their paths are not files in the checkout.
+    let files = !d["toolName"].as_str().is_some_and(|t| t.contains('-'));
+    for key in ["path", "file_path", "new_path", "paths"]
+        .into_iter()
+        .filter(|_| files)
+    {
         match &args[key] {
             Value::String(p) => paths.push(p.clone()),
             Value::Array(list) => paths.extend(list.iter().filter_map(text)),
@@ -118,6 +123,13 @@ mod tests {
             assert_eq!(paths(form), ["src/a.rs", "../b.rs", "c.rs"]);
         }
         assert!(paths(json!({"command":"cargo test"})).is_empty());
+    }
+
+    #[test]
+    fn a_document_name_is_not_a_file_to_edit() {
+        let call =
+            json!({"toolName":"brigade-knowledge_read","toolArgs":{"path":"docs/contract.md"}});
+        assert!(read("preToolUse", &call).paths.is_empty());
     }
 
     #[test]

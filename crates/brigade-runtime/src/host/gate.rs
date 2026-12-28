@@ -270,7 +270,7 @@ fn wait_for_gate(
         loop {
             let mut h = shared.lock().expect("host lock");
             let gate = h.gates.get_mut(&task).context("gate no longer running")?;
-            gate.process.observe()?;
+            let _ = gate.process.observe()?;
             if let Some(status) = gate.process.exited()? {
                 let tail = if status.success() {
                     String::new()

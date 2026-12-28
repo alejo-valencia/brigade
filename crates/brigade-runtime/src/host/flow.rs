@@ -348,7 +348,7 @@ impl Host {
             needs = Some(held.why.clone());
         }
         if let Some(ask) = self.attention.get(&t.id) {
-            needs = Some(ask.clone());
+            needs = Some(ask.text.clone());
         }
         (card.stage, card.needs_you) = (stage, needs);
         Ok(())
@@ -439,7 +439,7 @@ impl Host {
                 let (base, sha) = (dev.base.as_deref().unwrap_or("?"), dev.sha.as_deref().unwrap_or("?"));
                 let when = if dev.state == State::Merged { "after its merge" } else { "before it can merge" };
                 format!(
-                    "You check task {} of {} {when}. Your checkout is its exact commit {sha}. See the change with `git diff {base} {sha}`. Brigade already ran the repository's test command on it, so look for what those tests miss: compare the change with the brief and the project's documents, and run your own tests of the risky parts. Record qa_verdict before task_submit. A fail returns the work to the developer with your evidence, so give the exact steps, the expected result and the actual result. Use blocked only if you cannot test.\n\nThe developer's brief:\n{}\n",
+                    "You check task {} of {} {when}. Your checkout is its exact commit {sha}. See the change with `git diff {base} {sha}`. Brigade already ran the repository's test command on it, so look for what those tests miss: compare the change with the brief and the project's documents, and run your own tests of the risky parts. Record qa_verdict before task_submit. A fail returns the work to the developer and costs another round, so use it only if a stated requirement is not met, or if a person who uses this product normally can get a wrong or harmful result. Do not fail for extreme inputs that no real use has, for style, or for problems that this change did not cause or need to solve; describe them in the evidence of a pass. For a fail, give the exact steps, the expected result and the actual result. Use blocked only if you cannot test.\n\nThe developer's brief:\n{}\n",
                     dev.id, dev.agent, short(&dev.title, 5000)
                 )
             }

@@ -87,8 +87,8 @@ fn member_fixture() {
             replaces: None,
         });
         let change = serde_json::from_value(json!({
-            "agents":{"alpha-security":{"role":"security","repo":"alpha","paths":["src/auth"],"instructions":"security"}},
-            "instructions":{"security":"## Before you submit\n- Try the change without a session\n"},
+            "agents":{"alpha-security":{"role":"security","repo":"alpha","paths":["src/auth"],"instructions":"security.md"}},
+            "instructions":{"security.md":"## Before you submit\n- Try the change without a session\n"},
             "rules":{"parity":{"repo":"alpha","planner":"beta-pm","when":{"paths":["src"]}}}
         })).unwrap();
         tool(Tool::TeamPropose {

@@ -13,9 +13,50 @@ use brigade_core::{
     store::{State, Task},
 };
 use serde_json::{json, Value};
-use std::path::{Component, Path, PathBuf};
+use std::{
+    path::{Component, Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 const REMINDERS: u8 = 2;
+
+/// Something in a live run that only the operator can solve.
+pub(super) struct Attention {
+    pub text: String,
+    question: bool,
+    since: Instant,
+}
+impl Attention {
+    pub fn question(text: String) -> Self {
+        Self {
+            text,
+            question: true,
+            since: Instant::now(),
+        }
+    }
+    fn note(text: &str) -> Self {
+        Self {
+            question: false,
+            ..Self::question(text.into())
+        }
+    }
+    /// An agent can use several tools at the same time, so a finished tool does not prove that the
+    /// question was answered. The screen does.
+    pub fn over(&self, asking: bool) -> bool {
+        self.question && !asking && self.since.elapsed() > Duration::from_secs(2)
+    }
+}
+/// Copilot shows one of these lines below every question.
+pub(super) fn asks(screen: &str) -> bool {
+    [
+        "enter to select",
+        "enter to submit",
+        "esc to cancel",
+        "esc to decline",
+    ]
+    .iter()
+    .any(|line| screen.contains(line))
+}
 /// Tools that read files. Every other tool with a path changes them.
 const READERS: &[&str] = &["view", "grep", "glob"];
 
@@ -120,7 +161,6 @@ impl Host {
                 )
             }
             "preToolUse" => {
-                self.attention.remove(&id);
                 if !active {
                     return Ok(deny("this task has ended. Stop now."));
                 }
@@ -139,7 +179,6 @@ impl Host {
                 Ok(json!({}))
             }
             "postToolUse" if active => {
-                self.attention.remove(&id);
                 if let Some(command) = &call.command {
                     let result = call.result.as_deref().unwrap_or_default();
                     self.db.record_command(id, command, result)?;
@@ -155,7 +194,7 @@ impl Host {
             }
             "notification" if active => {
                 if let Some(message) = call.message {
-                    self.attention.insert(id, message);
+                    self.attention.insert(id, Attention::question(message));
                 }
                 Ok(json!({}))
             }
@@ -179,8 +218,8 @@ impl Host {
                         json!({"decision":"block","reason":"Brigade: this task is not submitted. Finish the work and call task_submit. If you cannot finish, send the blocker to your PM or the master with message_send, then call task_cancel for this task."}),
                     );
                 }
-                self.attention
-                    .insert(id, "stopped without submitting".into());
+                let note = "stopped without submitting; attach and steer it, or cancel the task";
+                self.attention.insert(id, Attention::note(note));
                 Ok(json!({}))
             }
             _ => Ok(json!({})),

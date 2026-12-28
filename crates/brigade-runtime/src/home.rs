@@ -61,6 +61,8 @@ impl Sandbox {
                 "seatbelt": {
                     "keychainAccess": false,
                     "extraMachLookups": [
+                        "com.apple.bsd.dirhelper",
+                        "com.apple.system.opendirectoryd.membership",
                         "com.apple.CoreSimulator.CoreSimulatorService",
                         "com.apple.CoreSimulator.simdiskimaged"
                     ]

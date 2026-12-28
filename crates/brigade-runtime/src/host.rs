@@ -79,7 +79,7 @@ pub(crate) struct Host {
     ready: BTreeSet<i64>,
     retiring: BTreeMap<i64, Retire>,
     /// Runs that wait for the operator, and why.
-    attention: BTreeMap<i64, String>,
+    attention: BTreeMap<i64, hook::Attention>,
     /// The newest message that each run was told about.
     noticed: BTreeMap<i64, i64>,
     reminders: BTreeMap<i64, u8>,
@@ -377,7 +377,8 @@ impl Host {
         );
         Ok(())
     }
-    fn change_team(&mut self, change: &TeamChange, pid: u32) -> Result<Value> {
+    fn change_team(&mut self, change: TeamChange, pid: u32) -> Result<Value> {
+        let change = &change.normalized();
         ensure!(
             self.idle(),
             "finish live runs and tests before you change the team, or use `brigade pause`"
@@ -488,6 +489,7 @@ impl Host {
             Tool::TeamPropose { change, reason } => {
                 ensure!(a.role == Role::Master, "only the master suggests the team");
                 ensure!(!change.is_empty(), "the suggestion changes nothing");
+                let change = change.normalized();
                 change.check(&self.ws, &self.cfg)?;
                 let proposal =
                     self.db
@@ -629,7 +631,15 @@ impl Host {
     }
     fn poll_run(&mut self, id: i64) -> Result<()> {
         let run = self.sessions.get_mut(&id).expect("live id");
-        run.observe()?;
+        if run.observe()? && self.cfg.agents[&self.db.task(id)?.agent].driver == Driver::Copilot {
+            let asking = hook::asks(&run.output());
+            if self.attention.get(&id).is_some_and(|a| a.over(asking)) {
+                self.attention.remove(&id);
+            } else if asking && !run.attached() && !self.attention.contains_key(&id) {
+                let text = "answer the question in its terminal".to_owned();
+                self.attention.insert(id, hook::Attention::question(text));
+            }
+        }
         if let Some(status) = run.exited()? {
             let t = self.db.task(id)?;
             let writes = self.cfg.agents[&t.agent].role == Role::Developer;
@@ -811,7 +821,7 @@ impl Host {
                 Ok(json!({"accepted":id}))
             }
             Request::Status => {
-                let live:BTreeMap<_,_>=self.sessions.iter().map(|(id,r)|(*id,json!({"pid":r.pid,"attached":r.attached(),"elapsed_s":r.since.elapsed().as_secs(),"preview":r.tail(),"needs_you":self.attention.get(id)}))).collect();
+                let live:BTreeMap<_,_>=self.sessions.iter().map(|(id,r)|(*id,json!({"pid":r.pid,"attached":r.attached(),"elapsed_s":r.since.elapsed().as_secs(),"preview":r.tail(),"needs_you":self.attention.get(id).map(|a|&a.text)}))).collect();
                 let mut tasks = self.db.cards()?;
                 for card in &mut tasks {
                     self.describe(card)?;
@@ -884,11 +894,11 @@ impl Host {
                     .iter()
                     .find(|p| p.0 == id)
                     .context("no open team proposal with this ID")?;
-                let result = self.change_team(&serde_json::from_str(change)?, pid)?;
+                let result = self.change_team(serde_json::from_str(change)?, pid)?;
                 self.db.team_accepted(id)?;
                 Ok(result)
             }
-            Request::TeamChange { change } => self.change_team(&change, pid),
+            Request::TeamChange { change } => self.change_team(change, pid),
             Request::Instructions { name, text } => {
                 let found = match text {
                     Some(text) => Some(self.ws.write_instructions(&name, &text)?),

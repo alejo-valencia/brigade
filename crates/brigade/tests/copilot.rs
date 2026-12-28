@@ -28,7 +28,8 @@ type Script = dyn Fn(usize, &str) -> Step + Send + Sync;
 fn shell(command: &str) -> Step {
     Step::Use(
         "bash",
-        json!({"command":command,"description":"Scripted step"}),
+        // A slow computer needs more than the usual 30 seconds for a build.
+        json!({"command":command,"description":"Scripted step","initial_wait":300}),
     )
 }
 /// Answer one chat completion. `script` gets the number of finished tool calls and the whole
@@ -180,7 +181,7 @@ impl Team {
     }
     #[track_caller]
     fn until<T>(&self, what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(300);
         loop {
             if let Some(v) = ready() {
                 return v;
@@ -653,7 +654,7 @@ fn a_rate_limited_model_is_replaced_and_the_task_continues() {
         }),
     );
     let id = team.start(&["add", "alpha-dev", "Build it", "--scope", "demo.txt"]);
-    let deadline = Instant::now() + Duration::from_secs(170);
+    let deadline = Instant::now() + Duration::from_secs(420);
     let done = loop {
         let board = call(&team.ws, Request::Status).unwrap();
         let task = board["tasks"][0].clone();

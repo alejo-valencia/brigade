@@ -52,6 +52,10 @@ pub enum Request {
     Retest {
         task: i64,
     },
+    /// Continue a failed task in a new session.
+    Retry {
+        task: i64,
+    },
     /// Build a change that takes a merged task back.
     Undo {
         task: i64,

@@ -14,6 +14,7 @@ const EVENTS: &[&str] = &[
     "postToolUse",
     "notification",
     "agentStop",
+    "errorOccurred",
 ];
 
 fn quoted(path: &Path) -> Result<String> {

@@ -115,6 +115,8 @@ enum Action {
     },
     /// Ask QA to check submitted work again. Reopens rejected work.
     Retest { task: i64 },
+    /// Start a failed task again. A developer continues in the same checkout.
+    Retry { task: i64 },
     /// Build a change that takes a merged task back. It needs tests, QA and approval like any other.
     Undo { task: i64 },
     /// Replay submitted work on the current head of its branch. Automatic work does this itself.
@@ -544,6 +546,7 @@ fn execute() -> Result<()> {
             verifies,
         },
         Action::Retest { task } => Request::Retest { task },
+        Action::Retry { task } => Request::Retry { task },
         Action::Undo { task } => Request::Undo { task },
         Action::Update { task } => Request::Move { task },
         Action::Pause => Request::Pause { paused: true },

@@ -3,7 +3,7 @@
 use super::{gate, start, Host};
 use anyhow::{ensure, Context, Result};
 use brigade_core::{
-    config::{Autostart, Profile, QaPolicy},
+    config::{Autostart, Profile, QaPolicy, Role},
     git::{self, Change, Moved},
     store::{Card, Link, NewTask, QaOutcome, Rejection, Relation, State, Task, Wait, CORRECTIONS},
 };
@@ -126,11 +126,7 @@ impl Host {
                     }
                 }
                 State::Queued => {
-                    let relation = self.db.link(t.id)?.map(|l| l.relation);
-                    // The operator chose the merge rules, so their plans start too.
-                    let ours = self.cfg.autostart == Autostart::All
-                        || matches!(relation, Some(Relation::Verifies | Relation::Corrects))
-                        || self.db.trigger(t.id)?.is_some();
+                    let ours = self.starts_itself(&t)?;
                     match self.wait(&t)? {
                         Some(Wait::Never(why)) => {
                             self.cancel(t.id, &format!("no longer needed: {why}"))?;
@@ -146,6 +142,15 @@ impl Host {
             }
         }
         Ok(jobs)
+    }
+    fn starts_itself(&self, t: &Task) -> Result<bool> {
+        let relation = self.db.link(t.id)?.map(|l| l.relation);
+        // The operator chose the merge rules, so their plans start too.
+        Ok(self.automatic()
+            && (self.cfg.autostart == Autostart::All
+                || matches!(relation, Some(Relation::Verifies | Relation::Corrects))
+                || self.restart.contains(&t.id)
+                || self.db.trigger(t.id)?.is_some()))
     }
     /// One session for each agent, and `max_runs` in total.
     fn has_room(&self, t: &Task) -> Result<bool> {
@@ -290,8 +295,23 @@ impl Host {
             State::Queued => match self.wait(t)? {
                 Some(Wait::Later(what)) => Some(format!("waits for {what}")),
                 Some(Wait::Never(why)) => Some(format!("cannot start: {why}")),
-                None => Some("ready to start".into()),
+                None => {
+                    if !self.starts_itself(t)? {
+                        needs = Some(format!("start it: `brigade start {}`", t.id));
+                    }
+                    Some("ready to start".into())
+                }
             },
+            State::Failed => {
+                let why = self.db.failure(t.id)?;
+                needs = Some(format!(
+                    "it failed: {}; run `brigade retry {}` to continue, or `brigade cancel {} --reason ...`",
+                    short(&why, 200),
+                    t.id,
+                    t.id
+                ));
+                Some("failed".into())
+            }
             State::Submitted if self.gates.contains_key(&t.id) => Some("running the tests".into()),
             State::Submitted => {
                 let repo = t.repo.as_deref().unwrap_or_default();
@@ -376,10 +396,20 @@ impl Host {
             "only submitted or merged work can be checked again"
         );
         let repo = t.repo.clone().context("not a coding task")?;
-        let agents: Vec<String> = self
-            .cfg
-            .reviewers(&repo, &self.db.files(id)?)
+        let files = self.db.files(id)?;
+        let required = self.cfg.reviewers(&repo, &files);
+        let passed: Vec<_> = self
+            .db
+            .reviews(&t, &required)?
+            .into_iter()
+            .filter(|r| r.outcome == QaOutcome::Pass && r.finished)
+            .map(|r| r.agent)
+            .collect();
+        // Do not pay again for a pass, unless every reviewer passed and the operator still asks.
+        let all = passed.len() == required.len();
+        let agents: Vec<String> = required
             .iter()
+            .filter(|a| all || !passed.iter().any(|p| p == *a))
             .map(|s| (*s).to_owned())
             .collect();
         ensure!(!agents.is_empty(), "{repo} has no QA agent");
@@ -409,6 +439,16 @@ impl Host {
     /// Tell an agent what its checkout contains and what other tasks it depends on.
     /// `full` adds long material, such as a patch, that an agent needs only one time.
     pub(super) fn context(&self, t: &Task, full: bool) -> Result<String> {
+        let again = self.db.restarts(t.id)? > 0;
+        let writes = self.cfg.agents[&t.agent].role == Role::Developer;
+        let note = if again && writes {
+            "An earlier session of this task ended before it submitted. Its files and commits are still in your checkout. Look at `git status` and `git log` first, and continue from there.\n"
+        } else {
+            ""
+        };
+        Ok(format!("{note}{}", self.purpose(t, full)?))
+    }
+    fn purpose(&self, t: &Task, full: bool) -> Result<String> {
         if let Some((source, _)) = self.db.trigger(t.id)? {
             let work = self.db.task(source)?;
             let repo = work.repo.as_deref().context("not a coding task")?;

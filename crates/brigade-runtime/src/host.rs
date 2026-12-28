@@ -8,7 +8,7 @@ use brigade_core::{
     config::{Driver, Profile, Role, Settings, Workspace},
     git,
     roles::{Step, When},
-    selection::{self, Decision},
+    selection::{self, Ask, Decision},
     store::{Link, NewTask, Relation, State, Store, Task},
     team::TeamChange,
 };
@@ -17,6 +17,7 @@ mod flow;
 mod gate;
 mod hook;
 mod review;
+mod trouble;
 pub(crate) use flow::work;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -89,6 +90,13 @@ pub(crate) struct Host {
     heads: BTreeMap<String, (String, Instant)>,
     next_jobs: Instant,
     paused: bool,
+    /// A problem of the whole workspace that only the operator can solve.
+    alert: Option<String>,
+    /// Models that a provider refuses, until when, and why.
+    blocked: BTreeMap<String, (Instant, String)>,
+    idle: BTreeMap<i64, trouble::Idle>,
+    /// Tasks to start again after their provider failed.
+    restart: BTreeSet<i64>,
     checking: BTreeSet<i64>,
     /// Submissions that an operator reads now.
     reading: BTreeSet<i64>,
@@ -128,6 +136,10 @@ impl Host {
             heads: BTreeMap::new(),
             next_jobs: Instant::now(),
             paused: false,
+            alert: None,
+            blocked: BTreeMap::new(),
+            idle: BTreeMap::new(),
+            restart: BTreeSet::new(),
             checking: BTreeSet::new(),
             reading: BTreeSet::new(),
             gates: BTreeMap::new(),
@@ -266,17 +278,34 @@ impl Host {
                 && t.repo
                     .as_ref()
                     .is_some_and(|r| !self.cfg.reviewers(r, &[]).is_empty());
-            let history =
-                self.db
-                    .model_history(t, driver.id(), t.profile.max(assessment.0), reviewed)?;
-            return Ok(selection::select(
-                policy, template, t.profile, assessment, &history, &t.agent,
-            ));
+            let same = self.cfg.agents.iter().filter(|(_, a)| a.role == agent.role);
+            let same: Vec<_> = same.map(|(id, _)| id.as_str()).collect();
+            let attempt = self.db.attempts(t.id)?;
+            let past = self.db.past(&t.agent, &same)?;
+            let unavailable = self.unavailable();
+            let mut ask = Ask {
+                agent: &t.agent,
+                role: &agent.role,
+                template,
+                profile: t.profile,
+                assessment,
+                strategy: self.cfg.strategy,
+                attempt,
+                history: &BTreeMap::new(),
+                past: &past,
+                unavailable: &unavailable,
+                context_need: self.db.context_need(&t.agent)?,
+            };
+            // Outcomes count only for the same level, so the level comes first.
+            let level = ask.difficulty().0;
+            let history = self.db.model_history(t, driver.id(), level, reviewed)?;
+            ask.history = &history;
+            return Ok(selection::select(policy, &ask));
         }
-        Ok(Decision::fixed(
-            t.profile,
-            self.cfg.effective_route(driver, &t.profile)?,
-        ))
+        let route = self.cfg.effective_route(driver, &t.profile)?;
+        let unavailable = self.unavailable();
+        let refused = unavailable.get(&route.model);
+        Ok(Decision::fixed(t.profile, route, refused))
     }
     fn reserve(&mut self, t: &Task) -> Result<()> {
         ensure!(
@@ -543,6 +572,15 @@ impl Host {
             }
         }
     }
+    /// End a live run without a result. Its files stay, so `retry` can continue the work.
+    fn stop_run(&mut self, id: i64, reason: &str) -> Result<()> {
+        self.db
+            .change(id, &[State::Running], State::Failed, reason, None)?;
+        if let Some(run) = self.sessions.get_mut(&id) {
+            run.request_stop()?;
+        }
+        Ok(())
+    }
     fn cancel(&mut self, id: i64, reason: &str) -> Result<Value> {
         ensure!(
             !reason.trim().is_empty() && reason.len() <= 1024,
@@ -555,6 +593,7 @@ impl Host {
                 State::Preparing,
                 State::Running,
                 State::Submitted,
+                State::Failed,
             ],
             State::Canceled,
             reason,
@@ -632,14 +671,10 @@ impl Host {
     fn poll_run(&mut self, id: i64) -> Result<()> {
         let run = self.sessions.get_mut(&id).expect("live id");
         if run.observe()? && self.cfg.agents[&self.db.task(id)?.agent].driver == Driver::Copilot {
-            let asking = hook::asks(&run.output());
-            if self.attention.get(&id).is_some_and(|a| a.over(asking)) {
-                self.attention.remove(&id);
-            } else if asking && !run.attached() && !self.attention.contains_key(&id) {
-                let text = "answer the question in its terminal".to_owned();
-                self.attention.insert(id, hook::Attention::question(text));
-            }
+            let screen = run.output();
+            self.watch(id, &screen)?;
         }
+        let run = self.sessions.get_mut(&id).expect("live id");
         if let Some(status) = run.exited()? {
             let t = self.db.task(id)?;
             let writes = self.cfg.agents[&t.agent].role == Role::Developer;
@@ -669,9 +704,26 @@ impl Host {
             if dir.join("copilot").is_dir() {
                 fs::remove_dir_all(dir.join("copilot"))?;
             }
+            let last = run.output();
             self.db
                 .end_run(id, &format!("exit code {}", status.exit_code()))?;
+            let started = self.ready.contains(&id);
+            if !started && t.state == State::Running && !status.success() {
+                // A start that never reached Brigade: keep what the harness said.
+                let lines: Vec<_> = last
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                let said = lines[lines.len().saturating_sub(4)..].join(" | ");
+                self.db.event(id, "start.failed", &said)?;
+            }
             self.sessions.remove(&id);
+            self.idle.remove(&id);
+            if self.restart.contains(&id) {
+                self.db
+                    .requeue(id, "starts again after a provider problem", false)?;
+            }
             self.ready.remove(&id);
             self.retiring.remove(&id);
             self.attention.remove(&id);
@@ -686,7 +738,8 @@ impl Host {
         } else if run.since.elapsed() > Duration::from_secs(60 * u64::from(self.cfg.max_minutes))
             && self.db.task(id)?.state == State::Running
         {
-            self.cancel(id, "wall-time budget exceeded")?;
+            let limit = self.cfg.max_minutes;
+            self.stop_run(id, &format!("time limit of {limit} minutes reached"))?;
         }
         Ok(())
     }
@@ -697,8 +750,8 @@ impl Host {
                 self.db.change(
                     *id,
                     &[State::Preparing],
-                    State::Canceled,
-                    "host shutting down during checkout preparation",
+                    State::Failed,
+                    "the host stopped while it prepared this run",
                     None,
                 )?;
             }
@@ -708,8 +761,8 @@ impl Host {
                 self.db.change(
                     id,
                     &[State::Running],
-                    State::Canceled,
-                    "host shutting down",
+                    State::Failed,
+                    "the host stopped during this run",
                     None,
                 )?;
             }
@@ -828,7 +881,7 @@ impl Host {
                 }
                 Ok(
                     json!({"workspace":self.ws.root,"agents":self.cfg.agents,"tasks":tasks,"live":live,"preparing":self.preparing,
-                    "day_aic":self.db.day_aic()?,"automatic":self.automatic()}),
+                    "day_aic":self.db.day_aic()?,"automatic":self.automatic(),"alert":self.alert}),
                 )
             }
             Request::Add {
@@ -846,6 +899,10 @@ impl Host {
             }
             Request::Pause { paused } => {
                 self.paused = paused;
+                self.alert = None;
+                if !paused {
+                    self.blocked.clear();
+                }
                 Ok(json!({"automatic":self.automatic()}))
             }
             Request::Events { task } => Ok(json!(self.db.events(task)?)),
@@ -939,6 +996,7 @@ impl Host {
             }
             Request::Merge { .. }
             | Request::Undo { .. }
+            | Request::Retry { .. }
             | Request::Move { .. }
             | Request::Review { .. }
             | Request::Start { .. }
@@ -1059,8 +1117,29 @@ fn start(shared: &Arc<Mutex<Host>>, mut host: MutexGuard<Host>, id: i64) -> Resu
     if decision.route.is_none() {
         host.db
             .event(id, "route.blocked", &serde_json::to_string(&decision)?)?;
+        let refused: Vec<_> = host
+            .unavailable()
+            .into_iter()
+            .map(|(model, why)| format!("{model} is {why}"))
+            .collect();
+        ensure!(
+            refused.is_empty(),
+            "task {id} waits for a model: {}",
+            refused.join(", ")
+        );
         bail!("no eligible model; task {id} remains queued. Inspect `brigade route {id}`");
     }
+    // Continue in the checkout of an earlier run. Only the agent's own Git ever reads it.
+    let writes = host.cfg.agents[&task.agent].role == Role::Developer;
+    let earlier = host.db.restarts(id)? > 0;
+    let kept = match (&task.repo, &task.base) {
+        (Some(repo), Some(base)) if writes && earlier => {
+            let tree = host.ws.tree(repo, id);
+            let stamp = host.db.target_baseline(id)?;
+            tree.is_dir().then(|| (tree, (base.clone(), stamp)))
+        }
+        _ => None,
+    };
     host.reserve(&task)?;
     let ws = host.ws.clone();
     // The master sees every repository as a clean copy, without untracked files such as secrets.
@@ -1087,6 +1166,20 @@ fn start(shared: &Arc<Mutex<Host>>, mut host: MutexGuard<Host>, id: i64) -> Resu
     // Copy history without holding the scheduler lock. Cancellation still wins
     // if it arrives before the prepared checkout becomes a live process.
     let checkout = (|| -> Result<_> {
+        if let Some((tree, source)) = kept {
+            return Ok((tree, Some(source)));
+        }
+        // Nothing of an unfinished preparation, or of a run that only read files, is kept.
+        let mut old = vec![
+            ws.run_dir(id).join("source"),
+            ws.run_dir(id).join("planning"),
+        ];
+        if let Some(repo) = &task.repo {
+            old.extend([ws.tree(repo, id), ws.review_store(id)]);
+        }
+        for folder in old.iter().filter(|f| f.is_dir()) {
+            fs::remove_dir_all(folder)?;
+        }
         if let Some((name, path, sha)) = &given {
             let dest = ws.run_dir(id).join("source").join(name);
             git::copy_files(path, sha, &dest, COPY_LIMIT)?;
@@ -1157,8 +1250,10 @@ fn start(shared: &Arc<Mutex<Host>>, mut host: MutexGuard<Host>, id: i64) -> Resu
             &format!("{e:#}"),
             None,
         )?;
+        h.restart.remove(&id);
         return Err(e);
     }
+    h.restart.remove(&id);
     Ok(json!({"id":id,"agent":task.agent,"state":"running","route":decision.route}))
 }
 
@@ -1259,6 +1354,12 @@ pub(crate) fn dispatch(shared: &Arc<Mutex<Host>>, env: Envelope, pid: u32) -> Re
                 verifies: None,
             })?;
             return start(shared, h, id);
+        }
+        Request::Retry { task } => {
+            let started = !h.db.commands(task)?.is_empty() || h.db.restarts(task)? > 0;
+            h.db.requeue(task, "the operator asked for another run", started)?;
+            h.restart.remove(&task);
+            return start(shared, h, task);
         }
         Request::Undo { task } => {
             drop(h);

@@ -207,9 +207,7 @@ impl Store {
                     None | Some(super::QaOutcome::Pass) => {}
                     Some(_) => return Ok(Some(Wait::Later(format!("a QA pass from {name}")))),
                 },
-                State::Canceled | State::Failed => {
-                    return Ok(Some(Wait::Never(format!("{name} ended without a result"))))
-                }
+                State::Canceled => return Ok(Some(Wait::Never(format!("{name} was canceled")))),
                 _ => return Ok(Some(Wait::Later(name))),
             }
         }
@@ -218,9 +216,7 @@ impl Store {
             let name = format!("task {} ({})", work.id, work.agent);
             return Ok(match work.state {
                 State::Submitted | State::Merged => None,
-                State::Canceled | State::Failed => {
-                    Some(Wait::Never(format!("{name} ended without a result")))
-                }
+                State::Canceled => Some(Wait::Never(format!("{name} was canceled"))),
                 _ => Some(Wait::Later(name)),
             });
         }
@@ -264,6 +260,59 @@ impl Store {
             }
         }
         Ok(None)
+    }
+    /// Archive the last run of a failed task, so that the same task can start again.
+    /// `evidence` tells if the failure says something about its model.
+    pub fn requeue(&mut self, id: i64, reason: &str, evidence: bool) -> Result<()> {
+        let tx = self.0.transaction()?;
+        ensure!(
+            tx.execute(
+                "UPDATE tasks SET state='queued' WHERE id=? AND state='failed'",
+                [id]
+            )? == 1,
+            "only failed work can be tried again"
+        );
+        tx.execute(
+            "INSERT INTO past_runs(task,driver,route,difficulty,started,ended,nano_aiu,reason,passed)
+             SELECT r.task,r.driver,r.route,d.difficulty,r.started,r.ended,coalesce(u.nano_aiu,0),?2,
+               CASE WHEN ?3 AND EXISTS (SELECT 1 FROM events e WHERE e.task=r.task AND e.kind='run.ready') THEN 0 END
+             FROM runs r LEFT JOIN route_decisions d ON d.task=r.task LEFT JOIN run_usage u ON u.task=r.task
+             WHERE r.task=?1",
+            params![id, reason, evidence],
+        )?;
+        for table in [
+            "route_feedback",
+            "run_exclusions",
+            "route_decisions",
+            "run_usage",
+            "runs",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE task=?"), [id])?;
+        }
+        audit(&tx, id, "requeued", reason)?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// How many earlier runs a task had.
+    pub fn restarts(&self, id: i64) -> Result<usize> {
+        let count: i64 =
+            self.0
+                .query_row("SELECT count(*) FROM past_runs WHERE task=?", [id], |r| {
+                    r.get(0)
+                })?;
+        Ok(count as usize)
+    }
+    /// The last reason in the audit trail why a task stopped.
+    pub fn failure(&self, id: i64) -> Result<String> {
+        let reason = self
+            .0
+            .query_row(
+                "SELECT detail FROM events WHERE task=? AND kind IN ('failed','run.ended') ORDER BY kind='failed' DESC,id DESC LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(reason.unwrap_or_else(|| "it ended without a result".into()))
     }
     pub fn verdict(&self, qa: i64) -> Result<Option<super::QaOutcome>> {
         let outcome: Option<String> = self

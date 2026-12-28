@@ -30,6 +30,7 @@ struct Board {
     agents: BTreeMap<String, Agent>,
     tasks: Vec<Card>,
     live: BTreeMap<i64, Value>,
+    alert: Option<String>,
 }
 fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
@@ -69,6 +70,9 @@ pub fn print_status(v: Value) -> Result<()> {
         for t in &b.tasks {
             println!("{}", row(t));
         }
+    }
+    if let Some(alert) = &b.alert {
+        println!("\nSTOPPED: {alert}");
     }
     let waiting = b
         .tasks

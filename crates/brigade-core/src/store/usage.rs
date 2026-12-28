@@ -1,5 +1,6 @@
 //! What each run costs, and the messages that an agent has not read.
 use super::Store;
+use crate::selection::Past;
 use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ fn credits(nano: i64) -> f64 {
     nano as f64 / 1e9
 }
 impl Store {
-    /// Reports can arrive out of order, so totals only grow. Context is the latest value.
+    /// Reports can arrive out of order, so totals only grow. Context is the largest value.
     pub fn record_usage(&self, id: i64, u: &Usage) -> Result<()> {
         let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
         self.0.execute(
@@ -35,7 +36,7 @@ impl Store {
              VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(task) DO UPDATE SET
              nano_aiu=max(nano_aiu,excluded.nano_aiu), input=max(input,excluded.input),
              output=max(output,excluded.output), cached=max(cached,excluded.cached),
-             context_tokens=CASE WHEN excluded.context_tokens>0 THEN excluded.context_tokens ELSE context_tokens END,
+             context_tokens=max(context_tokens,excluded.context_tokens),
              context_size=CASE WHEN excluded.context_size>0 THEN excluded.context_size ELSE context_size END,
              version=coalesce(excluded.version,version)",
             params![id, n(u.nano_aiu), n(u.input), n(u.output), n(u.cached), n(u.context_tokens),
@@ -55,18 +56,66 @@ impl Store {
     /// Everything that descends from the same first task, including follow-up work after merges.
     pub fn goal_aic(&self, id: i64) -> Result<f64> {
         Ok(credits(self.0.query_row(
-            &format!("{GOAL} SELECT coalesce(sum(nano_aiu),0) FROM run_usage WHERE task IN (SELECT id FROM goal)"),
+            &format!(
+                "{GOAL} SELECT coalesce(sum(nano_aiu),0) FROM
+                 (SELECT task,nano_aiu FROM run_usage UNION ALL SELECT task,nano_aiu FROM past_runs)
+                 WHERE task IN (SELECT id FROM goal)"
+            ),
             [id],
             |r| r.get(0),
         )?))
     }
     pub fn day_aic(&self) -> Result<f64> {
         Ok(credits(self.0.query_row(
-            "SELECT coalesce(sum(u.nano_aiu),0) FROM run_usage u JOIN runs r ON r.task=u.task
-             WHERE r.started > unixepoch()-86400",
+            "SELECT coalesce(sum(nano_aiu),0) FROM
+             (SELECT u.nano_aiu,r.started FROM run_usage u JOIN runs r ON r.task=u.task
+              UNION ALL SELECT nano_aiu,started FROM past_runs)
+             WHERE started > unixepoch()-86400",
             [],
             |r| r.get(0),
         )?))
+    }
+    /// Credits of finished runs by these agents, newest first.
+    pub fn past(&self, agent: &str, role: &[&str]) -> Result<Vec<Past>> {
+        let mut stmt = self.0.prepare(
+            "SELECT t.agent,json_extract(r.route,'$.model'),d.difficulty,u.nano_aiu FROM runs r
+             JOIN tasks t ON t.id=r.task JOIN route_decisions d ON d.task=r.task JOIN run_usage u ON u.task=r.task
+             WHERE r.ended IS NOT NULL AND u.nano_aiu>0 AND t.state IN ('submitted','publishing','merged','rejected','done')
+             ORDER BY r.ended DESC,r.task DESC LIMIT 400",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut past = Vec::new();
+        for row in rows {
+            let (who, model, difficulty, nano) = row?;
+            if role.contains(&who.as_str()) {
+                past.push(Past {
+                    same_agent: who == agent,
+                    model,
+                    difficulty: serde_json::from_str(&difficulty)?,
+                    aic: credits(nano),
+                });
+            }
+        }
+        Ok(past)
+    }
+    /// The largest share of the normal context window in the last runs of an agent.
+    pub fn context_need(&self, agent: &str) -> Result<Option<f64>> {
+        Ok(self.0.query_row(
+            "SELECT max(1.0*context_tokens/context_size) FROM
+             (SELECT u.context_tokens,u.context_size FROM run_usage u JOIN tasks t ON t.id=u.task
+              JOIN runs r ON r.task=u.task WHERE t.agent=? AND u.context_size>0
+              AND coalesce(json_extract(r.route,'$.context'),'default')='default'
+              ORDER BY r.started DESC LIMIT 8)",
+            [agent],
+            |r| r.get(0),
+        )?)
     }
     /// Unread messages for an agent after `noticed`: the newest ID, and who sent them.
     pub fn unread(&self, agent: &str, noticed: i64) -> Result<Option<(i64, usize, String)>> {

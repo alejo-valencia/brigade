@@ -150,10 +150,9 @@ impl Host {
                 let spent = self.db.run_aic(id)?;
                 let limit = self.cfg.limits.run_aic;
                 if let Some(limit) = limit.filter(|l| active && spent >= *l) {
-                    self.cancel(
-                        id,
-                        &format!("credit limit reached: {spent:.1} of {limit} AIC for one run"),
-                    )?;
+                    let why =
+                        format!("credit limit reached: {spent:.1} of {limit} AIC for one run");
+                    self.stop_run(id, &why)?;
                 }
                 let limit = limit.map(|l| format!(" of {l}")).unwrap_or_default();
                 Ok(
@@ -164,6 +163,7 @@ impl Host {
                 if !active {
                     return Ok(deny("this task has ended. Stop now."));
                 }
+                self.idle.remove(&id);
                 let reads = call.tool.as_deref().is_some_and(|t| READERS.contains(&t));
                 for path in &call.paths {
                     let refusal = if reads {
@@ -196,6 +196,10 @@ impl Host {
                 if let Some(message) = call.message {
                     self.attention.insert(id, Attention::question(message));
                 }
+                Ok(json!({}))
+            }
+            "errorOccurred" if active => {
+                self.provider_error(id, call.message.as_deref().unwrap_or("unknown error"))?;
                 Ok(json!({}))
             }
             "agentStop" => {

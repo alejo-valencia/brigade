@@ -1,5 +1,5 @@
 use crate::git;
-use crate::selection::Policy;
+use crate::selection::{Policy, Strategy};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -326,6 +326,8 @@ pub struct Settings {
     pub limits: Limits,
     #[serde(default)]
     pub autostart: Autostart,
+    #[serde(default)]
+    pub strategy: Strategy,
     /// Roles whose proposed knowledge is accepted without the operator.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub knowledge_editors: Vec<Role>,
@@ -442,18 +444,13 @@ impl Settings {
         for name in ["demo", "copilot"] {
             let mut profiles = BTreeMap::new();
             for p in ["fast", "balanced", "deep"] {
+                // A long context costs more. Brigade selects it when earlier runs needed it.
                 profiles.insert(
                     p.into(),
                     Route {
                         model: if name == "demo" { "fixture" } else { "auto" }.into(),
                         effort: None,
-                        context: (name == "copilot").then(|| {
-                            if p == "deep" {
-                                "long_context".into()
-                            } else {
-                                "default".into()
-                            }
-                        }),
+                        context: (name == "copilot").then(|| "default".into()),
                     },
                 );
             }
@@ -485,6 +482,7 @@ impl Settings {
                 day_aic: Some(2000.0),
             },
             autostart: Autostart::QaAndFixes,
+            strategy: Strategy::default(),
             knowledge_editors: vec![],
             max_runs: 4,
             max_minutes: 30,

@@ -20,6 +20,8 @@ const BIN: &str = env!("CARGO_BIN_EXE_brigade");
 enum Step {
     Use(&'static str, Value),
     Say(&'static str),
+    /// An HTTP error of the provider.
+    Fail(&'static str),
 }
 type Script = dyn Fn(usize, &str) -> Step + Send + Sync;
 
@@ -58,7 +60,13 @@ fn answer(mut stream: TcpStream, script: &Script, log: &Mutex<String>) -> std::i
         Step::Say("Scripted title")
     } else {
         log.lock().unwrap().clone_from(&text);
-        script(used, &text)
+        // The name of the model lets a script refuse one of them.
+        let model = request["model"].as_str().unwrap_or_default();
+        if model.starts_with("refused") {
+            Step::Fail("429 Too Many Requests")
+        } else {
+            script(used, &text)
+        }
     };
     let (delta, reason) = match step {
         Step::Use(suffix, args) => {
@@ -72,6 +80,12 @@ fn answer(mut stream: TcpStream, script: &Script, log: &Mutex<String>) -> std::i
             )
         }
         Step::Say(text) => (json!({"role":"assistant","content":text}), "stop"),
+        Step::Fail(status) => {
+            let body = json!({"error":{"message":status,"type":"error"}}).to_string();
+            let length = body.len();
+            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}")?;
+            return stream.flush();
+        }
     };
     let chunk = |delta: Value, reason: Option<&str>| {
         json!({"id":"x","object":"chat.completion.chunk","created":1,"model":"scripted",
@@ -613,6 +627,52 @@ fn qa_rejects_a_bug_and_the_developer_corrects_it_before_the_merge() {
         fs::read(team.ws.root.join("alpha/demo.txt")).unwrap(),
         b"good\n"
     );
+}
+
+#[test]
+#[ignore = "needs the GitHub Copilot CLI"]
+fn a_rate_limited_model_is_replaced_and_the_task_continues() {
+    let team = Team::new(
+        |cfg| {
+            let rates = |aic: u32| json!({"capability":"deep","input_aic_per_million":aic,"output_aic_per_million":aic});
+            cfg["model_selection"] =
+                json!({"copilot":{"models":{"refused-model":rates(1),"second-model":rates(9)}}});
+            for route in cfg["routing"]["copilot"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                route["model"] = "auto".into();
+            }
+            cfg["autostart"] = "qa_and_fixes".into();
+        },
+        Box::new(|used, _| match used {
+            0 => shell(COMMIT),
+            1 => Step::Use("task_submit", json!({})),
+            _ => Step::Say("Submitted."),
+        }),
+    );
+    let id = team.start(&["add", "alpha-dev", "Build it", "--scope", "demo.txt"]);
+    let deadline = Instant::now() + Duration::from_secs(170);
+    let done = loop {
+        let board = call(&team.ws, Request::Status).unwrap();
+        let task = board["tasks"][0].clone();
+        if task["state"] == "submitted" {
+            break task;
+        }
+        assert!(Instant::now() < deadline, "{task} {}", team.events(id));
+        thread::sleep(Duration::from_millis(500));
+    };
+    assert_eq!(done["model"], "second-model");
+    let events = team.events(id);
+    assert!(
+        events.contains("provider.failed") && events.contains("RateLimit"),
+        "{events}"
+    );
+    // The refused model is not evidence of bad work, and it is not used until it recovers.
+    let next = team.ok(&["add", "alpha-dev", "Build more"])["id"].to_string();
+    let route = team.ok(&["route", &next]).to_string();
+    assert!(route.contains("rate limited by the provider"), "{route}");
 }
 
 #[test]

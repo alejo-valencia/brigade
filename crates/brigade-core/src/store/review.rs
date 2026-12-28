@@ -61,8 +61,10 @@ impl Store {
             WHERE t.agent=?1 AND t.repo IS ?2 AND r.driver=?3 AND r.ended IS NOT NULL
               AND coalesce(d.difficulty,t.profile)=?4
               AND NOT EXISTS (SELECT 1 FROM run_exclusions x WHERE x.task=t.id))
-            SELECT model,passed FROM samples WHERE passed IS NOT NULL AND model!='auto'
-            ORDER BY ended DESC,id DESC LIMIT 64",
+            SELECT model,passed FROM (SELECT model,passed,ended,id FROM samples UNION ALL
+              SELECT json_extract(p.route,'$.model'),p.passed,p.ended,p.task FROM past_runs p JOIN tasks t ON t.id=p.task
+              WHERE t.agent=?1 AND t.repo IS ?2 AND p.driver=?3 AND p.difficulty=?4)
+            WHERE passed IS NOT NULL AND model!='auto' ORDER BY ended DESC,id DESC LIMIT 64",
         )?;
         let rows = stmt.query_map(
             params![

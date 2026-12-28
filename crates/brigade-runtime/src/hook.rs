@@ -57,6 +57,13 @@ fn read(event: &str, d: &Value) -> HookCall {
         )
         .then(|| text(&d["message"]))
         .flatten()
+        // Errors of tools are normal work. Only errors of the model provider matter here.
+        .or_else(|| {
+            let model = d["errorContext"]
+                .as_str()
+                .is_none_or(|c| c != "tool_execution");
+            (event == "errorOccurred" && model).then(|| text(&d["error"]["message"]))?
+        })
         .map(|m| m.chars().take(300).collect()),
         command: (event == "postToolUse")
             .then(|| text(&args["command"]))

@@ -174,6 +174,10 @@ impl Store {
         CREATE TABLE IF NOT EXISTS proposal_targets(id TEXT PRIMARY KEY REFERENCES proposals(id), path TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS team_proposals(id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks(id),
           change TEXT NOT NULL, reason TEXT NOT NULL, accepted INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS past_runs(id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks(id),
+          driver TEXT NOT NULL, route TEXT NOT NULL, difficulty TEXT, started INTEGER NOT NULL, ended INTEGER,
+          nano_aiu INTEGER NOT NULL, reason TEXT NOT NULL, passed INTEGER);
+        CREATE INDEX IF NOT EXISTS past_runs_task ON past_runs(task);
         CREATE TABLE IF NOT EXISTS inbox_marks(agent TEXT PRIMARY KEY, seen INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS qa_verdicts(qa INTEGER PRIMARY KEY REFERENCES tasks(id),
           source INTEGER NOT NULL REFERENCES tasks(id), repo TEXT NOT NULL, sha TEXT NOT NULL,
@@ -236,9 +240,13 @@ impl Store {
     /// Tasks with the facts an operator needs to judge them, newest first.
     pub fn cards(&self) -> Result<Vec<Card>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {TASK},json_extract(r.route,'$.model'),v.outcome,u.nano_aiu/1e9 FROM tasks t
+            "SELECT {TASK},json_extract(r.route,'$.model'),v.outcome,
+               CASE WHEN u.task IS NOT NULL OR p.nano IS NOT NULL
+                 THEN (coalesce(u.nano_aiu,0)+coalesce(p.nano,0))/1e9 END FROM tasks t
              LEFT JOIN runs r ON r.task=t.id LEFT JOIN qa_verdicts v ON v.qa=t.id
-             LEFT JOIN run_usage u ON u.task=t.id ORDER BY t.id DESC"
+             LEFT JOIN run_usage u ON u.task=t.id
+             LEFT JOIN (SELECT task,sum(nano_aiu) AS nano FROM past_runs GROUP BY task) p ON p.task=t.id
+             ORDER BY t.id DESC"
         ))?;
         let rows = stmt.query_map([], |row| {
             Ok(Card {
@@ -303,7 +311,8 @@ impl Store {
         )?;
         if let Some((_, stamp)) = source {
             tx.execute(
-                "INSERT INTO target_baselines(task,stamp) VALUES(?,?)",
+                "INSERT INTO target_baselines(task,stamp) VALUES(?,?)
+                 ON CONFLICT(task) DO UPDATE SET stamp=excluded.stamp",
                 params![id, stamp],
             )?;
         }

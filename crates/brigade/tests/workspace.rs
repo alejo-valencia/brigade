@@ -75,7 +75,10 @@ fn copilot_auto_uses_provider_effort_in_fresh_and_legacy_workspaces() {
     }
     let routes = cfg.routing.get_mut("copilot").unwrap();
     let deep = routes.get_mut("deep").unwrap();
+    // A long context costs more, so new workspaces do not start with it.
+    assert_eq!(deep.context.as_deref(), Some("default"));
     deep.effort = Some("high".into());
+    deep.context = Some("long_context".into());
     let legacy = cfg
         .effective_route(&Driver::Copilot, &Profile::Deep)
         .unwrap();
@@ -846,7 +849,15 @@ fn a_run_stops_at_its_credit_limit_and_no_new_work_starts_above_the_others() {
     );
     let first = add(root, "alpha-dev", "Spend");
     ok(root, &["start", &first.to_string()]);
-    f.state(first, "canceled", true);
+    let stopped = |id: i64| {
+        until(|| {
+            let board = ok(root, &["status", "--json"]);
+            let mut tasks = board["tasks"].as_array().unwrap().iter();
+            let ended = board["live"].get(id.to_string()).is_none();
+            (tasks.any(|t| t["id"] == id && t["state"] == "failed") && ended).then_some(())
+        })
+    };
+    stopped(first);
     let events = ok(root, &["events", &first.to_string()]).to_string();
     assert!(
         events.contains("credit limit reached: 6.0 of 5 AIC"),
@@ -859,7 +870,7 @@ fn a_run_stops_at_its_credit_limit_and_no_new_work_starts_above_the_others() {
     );
     let second = add(root, "beta-dev", "Spend");
     ok(root, &["start", &second.to_string()]);
-    f.state(second, "canceled", true);
+    stopped(second);
     let third = add(root, "alpha-dev", "Spend").to_string();
     let refused = cli(root, &["start", &third]);
     let text = String::from_utf8_lossy(&refused.stderr);

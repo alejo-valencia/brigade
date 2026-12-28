@@ -53,6 +53,10 @@ fn robot_fixture() {
         submit();
         return;
     }
+    if title.starts_with("Stop once") && !Path::new("half.txt").exists() {
+        fs::write("half.txt", "unfinished\n").unwrap();
+        return;
+    }
     // The bridge exports the commit, so submit through it like a real harness.
     let order = title.rsplit("write ").next().unwrap();
     let (file, mut text) = order.split_once(' ').unwrap();
@@ -82,6 +86,13 @@ fn robot_fixture() {
         }
     } else {
         fs::write(file, format!("{text}\n")).unwrap();
+    }
+    if Path::new("half.txt").exists() {
+        assert!(brief["context"]
+            .as_str()
+            .unwrap()
+            .contains("still in your checkout"));
+        fs::remove_file("half.txt").unwrap();
     }
     git::config_commit(Path::new("."), &[file], "Robot change").unwrap();
     let mut bridge = std::process::Command::new(BIN)
@@ -370,6 +381,45 @@ fn a_conflict_becomes_a_correction_that_keeps_both_changes() {
     f.stage(fixed, "ready to merge");
     assert!(f.approve(fixed).status.success());
     assert_eq!(f.main("demo.txt").as_deref(), Some("first\nsecond"));
+}
+
+#[test]
+fn a_failed_task_continues_in_its_own_checkout() {
+    let f = team("qa_and_fixes");
+    let dev = f.order(
+        "alpha-dev",
+        "Stop once, then write demo.txt good",
+        "demo.txt",
+        &[],
+    );
+    let later = f.order(
+        "alpha-dev2",
+        "write two.txt good",
+        "two.txt",
+        &["--after", &dev.to_string()],
+    );
+    f.begin(dev);
+    let card = f.stage(dev, "failed");
+    assert!(
+        card["needs_you"]
+            .as_str()
+            .unwrap()
+            .contains("brigade retry"),
+        "{card}"
+    );
+    // A failure is not a decision, so work that needs this task still waits.
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(f.card(later)["state"], "queued");
+    until(|| {
+        cli(&f.ws.root, &["retry", &dev.to_string()])
+            .status
+            .success()
+            .then_some(())
+    });
+    f.stage(dev, "ready to merge");
+    assert!(f.approve(dev).status.success());
+    assert_eq!(f.main("demo.txt").as_deref(), Some("good"));
+    assert!(f.events(dev).contains("requeued"));
 }
 
 #[test]

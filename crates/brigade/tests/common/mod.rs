@@ -210,6 +210,12 @@ impl Fixture {
             .unwrap();
         ok(root, &["start", &id.to_string()]);
         self.finish(id, "submitted");
+        until(|| {
+            let board = call(&self.ws, Request::Status).unwrap();
+            let tasks = board["tasks"].as_array().unwrap().iter();
+            let mut ready = tasks.filter(|t| t["stage"] == "ready to merge");
+            ready.any(|t| t["id"] == id).then_some(())
+        });
         let sha = Store::open(&self.ws)
             .unwrap()
             .task(id)

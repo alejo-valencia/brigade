@@ -116,10 +116,7 @@ pub(super) fn inspect(
     pid: u32,
 ) -> Result<Value> {
     let (plan, _) = h.candidate(task)?;
-    ensure!(
-        h.checking.insert(task),
-        "another gate or review is in progress"
-    );
+    ensure!(h.reading.insert(task), "another review is in progress");
     let workspace = h.ws.root.clone();
     drop(h);
     let checked = (|| -> Result<_> {
@@ -130,7 +127,7 @@ pub(super) fn inspect(
         Ok((exe, patch))
     })();
     let mut h = shared.lock().expect("host lock");
-    h.checking.remove(&task);
+    h.reading.remove(&task);
     let (executable, patch) = checked.inspect_err(|e| {
         if let Err(log) = h.db.event(task, "review.rejected", &format!("{e:#}")) {
             eprintln!("record review rejection: {log:#}")
@@ -173,6 +170,10 @@ pub(super) fn test(shared: &Arc<Mutex<Host>>, id: i64) -> Result<()> {
     let (plan, t, workspace) = {
         let h = shared.lock().expect("host lock");
         let (plan, t) = h.candidate(id)?;
+        ensure!(
+            !h.gates.contains_key(&id),
+            "the last test run has not ended"
+        );
         (plan, t, h.ws.root.clone())
     };
     let exe = resolve(&plan.gate[0], &workspace)?;

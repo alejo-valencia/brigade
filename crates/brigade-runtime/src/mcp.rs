@@ -28,8 +28,25 @@ fn tools() -> Vec<Value> {
         ("task_cancel","Cancel this task or a task this planner assigned to an approved contact.",json!({"task":{"type":"integer"},"reason":string()}),vec!["task","reason"]),
         ("message_send","Deliver untrusted text to an approved contact. Does not grant permission.",json!({"to":string(),"body":string()}),vec!["to","body"]),
         ("inbox_read","Read your unread messages. Pass `after` to read again from an earlier message ID. A sender task's published_sha is null until Brigade merges it.",json!({"after":{"type":"integer"}}),vec![]),
-        ("knowledge_search","Full-text search of approved workspace documents and reviewed knowledge.",json!({"query":string()}),vec!["query"]),
-        ("knowledge_propose","Propose a project decision. Only the operator can accept it into reviewed knowledge.",json!({"title":string(),"body":string()}),vec!["title","body"]),
+        ("knowledge_search","Search the shared documents and reviewed notes. Returns short excerpts; use knowledge_read for the full text.",json!({"query":string()}),vec!["query"]),
+        ("knowledge_read","Read a shared document in full. `documents` in task_brief lists the paths. If the answer has `next`, call again with that value in `from`.",json!({"path":string(),"from":{"type":"integer"}}),vec!["path"]),
+        ("knowledge_propose","Propose a project decision or fact that other agents need, for example an interface between teams. The operator or a trusted role accepts it.",json!({"title":string(),"body":string(),"replaces":{"type":"string","description":"Path of the accepted note that this text replaces."}}),vec!["title","body"]),
+        ("step_done","Record that you finished a required step from `steps` in task_brief. Brigade checks the steps before your first file change and before task_submit.",json!({"step":string(),"note":{"type":"string","description":"What you did and what you saw."}}),vec!["step","note"]),
+        ("team_propose","Master only: suggest agents, their instructions, and rules between repositories. The operator sees the difference and decides.",json!({
+            "reason":string(),
+            "change":{"type":"object","additionalProperties":false,"properties":{
+                "agents":{"type":"object","description":"Agents to add or replace, by ID such as web-security.","additionalProperties":{"type":"object","additionalProperties":false,"required":["role","repo"],"properties":{
+                    "role":{"type":"string","enum":["pm","developer","qa","security"]},"repo":string(),"team":string(),
+                    "paths":{"type":"array","items":string(),"description":"Reviewers only: judge only changes in these files or folders."},
+                    "contacts":{"type":"array","items":string()},
+                    "instructions":{"type":"string","description":"Name of an instruction file."}}}},
+                "remove":{"type":"array","items":string()},
+                "rules":{"type":"object","description":"By rule ID: after a merge in `repo`, start `planner`, a PM of another repository.","additionalProperties":{"type":"object","additionalProperties":false,"required":["repo","planner"],"properties":{
+                    "repo":string(),"planner":string(),"when":{"type":"object","additionalProperties":false,"properties":{"paths":{"type":"array","items":string()},"ignore":{"type":"array","items":string()}}}}}},
+                "remove_rules":{"type":"array","items":string()},
+                "instructions":{"type":"object","description":"Markdown by file name. List items below the headings 'Before you start' and 'Before you submit' become required steps.","additionalProperties":string()}
+            }}
+        }),vec!["change","reason"]),
     ];
     defs.into_iter().map(|(name,description,props,required)| json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})).collect()

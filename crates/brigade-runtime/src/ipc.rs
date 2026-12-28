@@ -3,6 +3,7 @@ use brigade_core::config::{Profile, Settings, Workspace};
 use brigade_core::selection::Policy;
 pub use brigade_core::store::Usage;
 use brigade_core::store::{Feedback, QaOutcome};
+use brigade_core::team::TeamChange;
 use interprocess::local_socket::{prelude::*, Listener, ListenerOptions, Name, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -122,6 +123,19 @@ pub enum Request {
         lease: String,
     },
     Down,
+    /// Suggestions of the master for the team, and changes by the operator.
+    TeamProposals,
+    TeamAccept {
+        id: i64,
+    },
+    TeamChange {
+        change: TeamChange,
+    },
+    /// Show or replace an instruction file.
+    Instructions {
+        name: String,
+        text: Option<String>,
+    },
     /// An event of a live run, reported by `brigade hook`.
     Hook {
         call: HookCall,
@@ -184,6 +198,22 @@ pub enum Tool {
     KnowledgePropose {
         title: String,
         body: String,
+        /// Path of an accepted note that this text replaces.
+        #[serde(default)]
+        replaces: Option<String>,
+    },
+    KnowledgeRead {
+        path: String,
+        #[serde(default)]
+        from: usize,
+    },
+    StepDone {
+        step: String,
+        note: String,
+    },
+    TeamPropose {
+        change: TeamChange,
+        reason: String,
     },
     MessageSend {
         to: String,

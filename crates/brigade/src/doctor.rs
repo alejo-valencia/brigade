@@ -1,7 +1,7 @@
 //! Find setup problems before an agent spends credits on them.
 use anyhow::{bail, Result};
 use brigade_core::{
-    config::{Driver, Role, Settings, Workspace},
+    config::{Driver, Settings, Workspace},
     git,
 };
 use serde::Serialize;
@@ -139,7 +139,7 @@ impl Report {
                     }
                 }
             }
-            if cfg.reviewers(name).is_empty() {
+            if cfg.reviewers(name, &[]).is_empty() {
                 self.add(
                     Level::Warning,
                     &check,
@@ -173,7 +173,7 @@ impl Report {
             .iter()
             .filter(|(id, a)| {
                 let rules = [a.role.name(), id.as_str()];
-                matches!(a.role, Role::Developer | Role::Qa)
+                !a.role.plans()
                     && rules
                         .iter()
                         .filter_map(|k| cfg.permissions.get(*k))

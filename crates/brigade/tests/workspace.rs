@@ -1177,6 +1177,7 @@ fn agent_contract_fixture() {
             call: Tool::KnowledgePropose {
                 title: "Test cadence".into(),
                 body: "Run the integration suite nightly.".into(),
+                replaces: None,
             },
         },
     )

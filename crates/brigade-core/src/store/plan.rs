@@ -199,6 +199,9 @@ impl Store {
             }
             let name = format!("task {} ({})", work.id, work.agent);
             match work.state {
+                State::Merged if self.taken_back(work.id)? => {
+                    return Ok(Some(Wait::Never(format!("{name} was taken back"))))
+                }
                 State::Merged => {}
                 State::Done => match self.verdict(work.id)? {
                     None | Some(super::QaOutcome::Pass) => {}
@@ -222,6 +225,10 @@ impl Store {
             });
         }
         Ok(None)
+    }
+    fn taken_back(&self, id: i64) -> Result<bool> {
+        let undone = self.linked(Relation::Undoes, id)?;
+        Ok(undone.iter().any(|t| t.state == State::Merged))
     }
     /// Tasks that wait for each other and include `start`. A submission waits for its QA.
     pub fn circle(&self, start: i64) -> Result<Option<Vec<i64>>> {
@@ -366,6 +373,74 @@ impl Store {
             valid.push(old);
         }
         Ok(valid)
+    }
+    /// The files that a submission changes. They decide who must judge it.
+    pub fn set_files(&mut self, id: i64, files: &[String]) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute("DELETE FROM task_files WHERE task=?", [id])?;
+        for path in files {
+            tx.execute(
+                "INSERT INTO task_files(task,path) VALUES(?,?)",
+                params![id, path],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn files(&self, id: i64) -> Result<Vec<String>> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT path FROM task_files WHERE task=? ORDER BY path")?;
+        let rows = stmt.query_map([id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    /// The merged task and the rule that started a planning task.
+    pub fn trigger(&self, id: i64) -> Result<Option<(i64, String)>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT source,rule FROM trigger_firings WHERE child=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+    pub fn finish_step(&self, id: i64, step: &str, note: &str) -> Result<()> {
+        ensure!(
+            !note.trim().is_empty() && note.len() <= 1024,
+            "say in up to 1024 bytes what you did and what you saw"
+        );
+        self.0.execute(
+            "INSERT INTO task_steps(task,step,note) VALUES(?,?,?)
+             ON CONFLICT(task,step) DO UPDATE SET note=excluded.note",
+            params![id, step, note],
+        )?;
+        self.event(id, "step.done", &format!("{step}: {note}"))
+    }
+    pub fn finished_steps(&self, id: i64) -> Result<Vec<String>> {
+        let mut stmt = self.0.prepare("SELECT step FROM task_steps WHERE task=?")?;
+        let rows = stmt.query_map([id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn propose_team(&self, id: i64, change: &str, reason: &str) -> Result<i64> {
+        self.0.execute(
+            "INSERT INTO team_proposals(task,change,reason) VALUES(?,?,?)",
+            params![id, change, reason],
+        )?;
+        Ok(self.0.last_insert_rowid())
+    }
+    /// Open team proposals, newest first: ID, change and reason.
+    pub fn team_proposals(&self) -> Result<Vec<(i64, String, String)>> {
+        let mut stmt = self.0.prepare(
+            "SELECT id,change,reason FROM team_proposals WHERE accepted=0 ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn team_accepted(&self, id: i64) -> Result<()> {
+        self.0
+            .execute("UPDATE team_proposals SET accepted=1 WHERE id=?", [id])?;
+        Ok(())
     }
     /// The automatic test run passed on this exact commit.
     pub fn tests_passed(&self, t: &Task) -> Result<bool> {

@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use brigade_core::{
     config::Role,
     git,
+    roles::When,
     store::{State, Task},
 };
 use serde_json::{json, Value};
@@ -41,9 +42,12 @@ impl Host {
             None => self.ws.run_dir(t.id).join("planning"),
         }
         .canonicalize()?;
-        let mut open = vec![own.clone()];
+        // A plan that follows a merge gets a copy of the repository that changed.
+        let given = [own.clone(), self.ws.run_dir(t.id).join("source")];
+        let given: Vec<_> = given.iter().filter_map(|p| p.canonicalize().ok()).collect();
+        let mut open = given.clone();
         let agent = &self.cfg.agents[&t.agent];
-        if matches!(agent.role, Role::Developer | Role::Qa) {
+        if !agent.role.plans() {
             open.push(std::env::temp_dir().canonicalize()?);
             let rules = [agent.role.name(), t.agent.as_str()];
             let custom = rules.iter().filter_map(|k| self.cfg.permissions.get(*k));
@@ -52,22 +56,23 @@ impl Host {
             open.extend(folders.filter_map(|p| existing(p)?.canonicalize().ok()));
         }
         let allowed = resolve(&own.join(plain)).is_some_and(|p| {
-            open.iter().any(|folder| p.starts_with(folder))
-                && (p.starts_with(&own) || !p.starts_with(&self.ws.dir))
+            let ours = given.iter().any(|folder| p.starts_with(folder));
+            ours || (open.iter().any(|folder| p.starts_with(folder))
+                && !p.starts_with(&self.ws.dir))
         });
         Ok((!allowed).then(|| format!("{path} is outside your checkout and the tool folders")))
     }
     /// Why this run may not edit `path`, if it may not.
     fn edit_refusal(&self, t: &Task, path: &str) -> Result<Option<String>> {
         let role = &self.cfg.agents[&t.agent].role;
-        if *role == Role::Qa {
+        if role.reviews() {
             let own = std::env::temp_dir().canonicalize()?;
             let probe = Path::new(path).is_absolute()
                 && resolve(Path::new(path))
                     .is_some_and(|p| p.starts_with(&own) && !p.starts_with(&self.ws.root));
             return Ok((!probe).then(|| {
                 format!(
-                    "QA does not change the checkout. Write your own test files in {}",
+                    "A reviewer does not change the checkout. Write your own test files in {}",
                     own.display()
                 )
             }));
@@ -81,9 +86,16 @@ impl Host {
             let relative = p.strip_prefix(&root).ok()?.to_str()?.to_owned();
             git::in_scope(&t.scope, &relative).then_some(())
         });
-        Ok(inside
-            .is_none()
-            .then(|| format!("{path} is outside the task scope {}", t.scope)))
+        if inside.is_none() {
+            return Ok(Some(format!(
+                "{path} is outside the task scope {}",
+                t.scope
+            )));
+        }
+        let open = self.open_steps(t, When::Start)?;
+        Ok((!open.is_empty()).then(|| {
+            format!("finish these steps before you change files, and record each one with step_done: {}", open.join("; "))
+        }))
     }
     pub(super) fn hook(&mut self, id: i64, call: HookCall) -> Result<Value> {
         let t = self.db.task(id)?;

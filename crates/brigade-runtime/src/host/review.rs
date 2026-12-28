@@ -1,7 +1,4 @@
-use super::{
-    flow::{self, reviewer},
-    Host,
-};
+use super::{flow, Host};
 use anyhow::{ensure, Context, Result};
 use brigade_core::{
     config::{Driver, QaPolicy},
@@ -24,7 +21,7 @@ pub(super) fn verdict(
     let result = (|| {
         let qa = h.db.task(id)?;
         ensure!(
-            qa.state == State::Running && reviewer(&h.cfg.agents[&qa.agent].role),
+            qa.state == State::Running && h.cfg.agents[&qa.agent].role.reviews(),
             "only a running, independent QA task may record a verdict"
         );
         let named = h.db.link(id)?.filter(|l| l.relation == Relation::Verifies);

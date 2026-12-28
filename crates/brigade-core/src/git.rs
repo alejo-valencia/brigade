@@ -10,9 +10,10 @@ use std::{
 
 mod transfer;
 pub use transfer::{
-    accept_submission, check_supported, export_submission, offer_previous, prepare_correction,
-    prepare_review, prepare_task, restack, revert, settings_stamp, test_commit, verify_snapshot,
-    verify_target, verify_unchanged, Change, GateCheckout, Moved, Promotion, Tested,
+    accept_submission, check_supported, copy_files, export_submission, offer_previous,
+    prepare_correction, prepare_review, prepare_task, published_patch, restack, revert,
+    settings_stamp, submission_files, test_commit, verify_snapshot, verify_target,
+    verify_unchanged, Change, GateCheckout, Moved, Promotion, Tested,
 };
 
 pub const NULL_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };

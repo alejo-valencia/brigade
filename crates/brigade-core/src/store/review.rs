@@ -224,16 +224,8 @@ impl Store {
         }
         Ok(reviews)
     }
-    pub fn release_evidence(
-        &self,
-        repo: &str,
-        sha: &str,
-        required: &BTreeSet<&str>,
-    ) -> Result<Value> {
-        ensure!(
-            !required.is_empty(),
-            "no required QA agent configured for {repo}"
-        );
+    /// The merged task that published a commit.
+    pub fn published(&self, repo: &str, sha: &str) -> Result<Task> {
         let source: i64 = self
             .0
             .query_row(
@@ -244,9 +236,14 @@ impl Store {
             )
             .optional()?
             .context("not a Brigade-published commit for this repository")?;
-        let reviews = self
-            .approval(&self.task(source)?, required)
-            .context("release denied")?;
-        Ok(json!({"repo":repo,"commit":sha,"source_task":source,"qa":reviews,"ready":true}))
+        self.task(source)
+    }
+    pub fn release_evidence(&self, dev: &Task, required: &BTreeSet<&str>) -> Result<Value> {
+        ensure!(
+            !required.is_empty(),
+            "no required QA agent configured for this repository"
+        );
+        let reviews = self.approval(dev, required).context("release denied")?;
+        Ok(json!({"repo":dev.repo,"commit":dev.sha,"source_task":dev.id,"qa":reviews,"ready":true}))
     }
 }

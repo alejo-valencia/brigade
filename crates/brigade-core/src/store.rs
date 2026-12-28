@@ -167,6 +167,13 @@ impl Store {
         CREATE TABLE IF NOT EXISTS run_commands(id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks(id),
           command TEXT NOT NULL, result TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS run_commands_task ON run_commands(task);
+        CREATE TABLE IF NOT EXISTS task_files(task INTEGER NOT NULL REFERENCES tasks(id), path TEXT NOT NULL,
+          PRIMARY KEY(task,path));
+        CREATE TABLE IF NOT EXISTS task_steps(task INTEGER NOT NULL REFERENCES tasks(id), step TEXT NOT NULL,
+          note TEXT NOT NULL, PRIMARY KEY(task,step));
+        CREATE TABLE IF NOT EXISTS proposal_targets(id TEXT PRIMARY KEY REFERENCES proposals(id), path TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS team_proposals(id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks(id),
+          change TEXT NOT NULL, reason TEXT NOT NULL, accepted INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS inbox_marks(agent TEXT PRIMARY KEY, seen INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS qa_verdicts(qa INTEGER PRIMARY KEY REFERENCES tasks(id),
           source INTEGER NOT NULL REFERENCES tasks(id), repo TEXT NOT NULL, sha TEXT NOT NULL,
@@ -472,6 +479,7 @@ impl Store {
         Ok(messages)
     }
     pub fn merged(&mut self, t: &Task, sha: &str, s: &Settings) -> Result<Vec<i64>> {
+        let files = self.files(t.id)?;
         let tx = self.0.transaction()?;
         ensure!(
             tx.execute(
@@ -486,10 +494,15 @@ impl Store {
             if t.repo.as_ref() != Some(&tr.repo) {
                 continue;
             }
+            if !tr.when.accepts(&files) {
+                audit(&tx, t.id, "trigger.skipped", rule)?;
+                continue;
+            }
             let a = &s.agents[&tr.planner];
+            let first: String = t.title.chars().take(4000).collect();
             let title = format!(
-                "Plan follow-up for {} (rule {}): {} merged at {}: {}",
-                a.team, rule, tr.repo, sha, t.title
+                "Plan follow-up work for {} (rule {rule}). {} merged a change at {sha}. Decide what {} must change, and create the tasks. If nothing is necessary, say why in a message to the master and finish.\n\nThe merged work:\n{first}",
+                a.team, tr.repo, a.team
             );
             tx.execute("INSERT INTO tasks(parent,agent,team,repo,title,scope,profile,state) VALUES(?,?,?,?,?,'.',?,'queued')",
                 params![t.id,tr.planner,a.team,a.repo,title,serde_json::to_string(&Profile::Deep)?])?;
@@ -546,6 +559,34 @@ impl Store {
         tx.commit()?;
         Ok(count)
     }
+    /// Documents that agents can read, with their size in bytes.
+    pub fn documents(&self) -> Result<Vec<(String, usize)>> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT path,length(CAST(body AS BLOB)) FROM knowledge ORDER BY path")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    /// A part of a document, and where the next part starts.
+    pub fn document(&self, path: &str, from: usize) -> Result<(String, Option<usize>)> {
+        const PAGE: usize = 24 * 1024;
+        let body: String = self
+            .0
+            .query_row("SELECT body FROM knowledge WHERE path=?", [path], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .with_context(|| format!("no document {path:?}; see `documents` in task_brief"))?;
+        ensure!(
+            body.is_char_boundary(from) && from <= body.len(),
+            "`from` must be 0 or the `next` value of the last answer"
+        );
+        let mut end = body.len().min(from + PAGE);
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok((body[from..end].into(), (end < body.len()).then_some(end)))
+    }
     pub fn search(&self, query: &str) -> Result<Vec<Value>> {
         ensure!(
             !query.trim().is_empty() && query.len() <= 500,
@@ -557,7 +598,15 @@ impl Store {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-    pub fn propose(&mut self, id: &str, task: i64, title: &str, body: &str) -> Result<()> {
+    /// `replaces` names an accepted note, as `documents` lists it.
+    pub fn propose(
+        &mut self,
+        id: &str,
+        task: i64,
+        title: &str,
+        body: &str,
+        replaces: Option<&str>,
+    ) -> Result<()> {
         ensure!(
             !title.trim().is_empty()
                 && title.len() <= 160
@@ -571,6 +620,24 @@ impl Store {
             "INSERT INTO proposals(id,task,title,body) VALUES(?,?,?,?)",
             params![id, task, title, body],
         )?;
+        if let Some(path) = replaces {
+            let note = path
+                .strip_prefix(".brigade/knowledge/")
+                .is_some_and(|n| !n.contains(['/', '\\']));
+            let known: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM knowledge WHERE path=?)",
+                [path],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                note && known,
+                "only an accepted note in .brigade/knowledge can be replaced, not {path:?}"
+            );
+            tx.execute(
+                "INSERT INTO proposal_targets(id,path) VALUES(?,?)",
+                params![id, path],
+            )?;
+        }
         audit(&tx, task, "knowledge.proposed", id)?;
         tx.commit()?;
         Ok(())
@@ -592,9 +659,33 @@ impl Store {
             )
             .optional()?
             .context("unknown or already accepted proposal")?;
+        let target: Option<String> = self
+            .0
+            .query_row("SELECT path FROM proposal_targets WHERE id=?", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let text = format!("# {title}\n\n{body}\n");
+        if let Some(path) = target {
+            let rel = path.trim_start_matches(".brigade/").to_owned();
+            let mut tmp = tempfile::NamedTempFile::new_in(ws.dir.join("knowledge"))?;
+            std::io::Write::write_all(&mut tmp, text.as_bytes())?;
+            tmp.persist(ws.dir.join(&rel))?;
+            if !crate::git::git(&ws.dir, &["status", "--porcelain", "--", &rel])?.is_empty() {
+                crate::git::config_commit(
+                    &ws.dir,
+                    &[&rel],
+                    "Replace reviewed workspace knowledge",
+                )?;
+            }
+            let tx = self.0.transaction()?;
+            tx.execute("UPDATE proposals SET accepted=1 WHERE id=?", [id])?;
+            audit(&tx, task, "knowledge.accepted", id)?;
+            tx.commit()?;
+            return Ok(());
+        }
         let rel = format!("knowledge/{id}.md");
         let dest = ws.dir.join(&rel);
-        let text = format!("# {title}\n\n{body}\n");
         // Safe to retry if interrupted between publishing the file, committing, and updating SQLite.
         if dest.exists() {
             ensure!(

@@ -736,6 +736,74 @@ fn changed_files(repo: &Path, from: &str, to: &str) -> Result<BTreeSet<String>> 
         .map(|n| Ok(std::str::from_utf8(n).context("non-UTF-8 path")?.to_owned()))
         .collect()
 }
+/// The files that a submission changes.
+pub fn submission_files(change: Change<'_>) -> Result<Vec<String>> {
+    let scratch = Scratch::submitted(change.store, change.base, change.sha, change.scope)?;
+    let files = changed_files(&scratch.repo, change.base, change.sha)?;
+    Ok(files.into_iter().collect())
+}
+/// The patch of a published change, limited in size.
+pub fn published_patch(repo: &Path, base: &str, sha: &str, limit: usize) -> Result<String> {
+    let args = [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        base,
+        sha,
+        "--",
+    ];
+    let patch = String::from_utf8_lossy(&bytes(repo, args)?).into_owned();
+    let cut = patch
+        .char_indices()
+        .map(|c| c.0)
+        .take_while(|i| *i <= limit)
+        .last();
+    Ok(match cut {
+        Some(cut) if patch.len() > limit => format!(
+            "{}\n[The patch is longer. Read the files for the rest.]",
+            &patch[..cut]
+        ),
+        _ => patch,
+    })
+}
+/// Copy the files of one commit, without history, for agents that only read. Returns false if the
+/// files are larger than `limit` bytes.
+pub fn copy_files(repo: &Path, sha: &str, dest: &Path, limit: u64) -> Result<bool> {
+    let sizes = bytes(repo, ["ls-tree", "-r", "-l", "-z", sha])?;
+    let total: u64 = records(&sizes)
+        .filter_map(|r| {
+            let head = r.split(|b| *b == b'\t').next()?;
+            let size = head.rsplit(|b| *b == b' ').next()?;
+            std::str::from_utf8(size).ok()?.parse::<u64>().ok()
+        })
+        .sum();
+    if total > limit {
+        return Ok(false);
+    }
+    fs::create_dir_all(dest)?;
+    let temp = tempfile::tempdir()?;
+    let mut prefix = dest.canonicalize()?.into_os_string();
+    prefix.push("/");
+    let mut option = std::ffi::OsString::from("--prefix=");
+    option.push(&prefix);
+    let git = || {
+        let mut c = command(repo);
+        c.env("GIT_INDEX_FILE", temp.path().join("index"));
+        c
+    };
+    capture(
+        git().args(["read-tree", sha]),
+        "read files for a planner",
+        1024,
+    )?;
+    capture(
+        git().args(["checkout-index", "--all"]).arg(option),
+        "copy files for a planner",
+        1024,
+    )?;
+    Ok(true)
+}
 /// Apply `from..to` to the head of a target branch in a private repository, and save the result
 /// as a new submission in `store`. The target repository does not change.
 fn replay(

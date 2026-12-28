@@ -2,9 +2,12 @@ mod demo;
 mod doctor;
 mod ui;
 use anyhow::{bail, ensure, Context, Result};
-use brigade_core::config::{Driver, Profile, Settings, Workspace};
+use brigade_core::config::{
+    Driver, MergeCondition, MergeTrigger, Profile, Role, Settings, Workspace,
+};
 use brigade_core::selection::Policy;
 use brigade_core::store::Feedback;
+use brigade_core::team::{Member, TeamChange};
 use brigade_runtime::{
     daemon, hook,
     ipc::{self, Request},
@@ -141,6 +144,26 @@ enum Action {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
+    /// Let the master suggest a team, and accept a suggestion.
+    Team {
+        #[command(subcommand)]
+        cmd: TeamCmd,
+    },
+    /// Add, change or remove one agent.
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
+    /// Read or write the instructions and required steps of a role or an agent.
+    Role {
+        #[command(subcommand)]
+        cmd: RoleCmd,
+    },
+    /// Connect repositories: a merge in one starts a plan in another.
+    Rule {
+        #[command(subcommand)]
+        cmd: RuleCmd,
+    },
     /// Search reviewed facts, inspect proposals or accept one into the workspace Git repo.
     Knowledge {
         #[command(subcommand)]
@@ -215,6 +238,82 @@ enum ConfigCmd {
     },
 }
 #[derive(Subcommand)]
+enum TeamCmd {
+    /// Start the master to look at the repositories and suggest a team. Uses credits.
+    Suggest {
+        /// What the team must be good at.
+        #[arg(default_value = "")]
+        wish: String,
+    },
+    /// Show the open suggestions.
+    Show,
+    Accept {
+        id: i64,
+    },
+}
+#[derive(Clone, ValueEnum)]
+enum MemberRole {
+    Pm,
+    Developer,
+    Qa,
+    Security,
+}
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Add an agent, or replace its settings.
+    Set {
+        id: String,
+        #[arg(long, value_enum)]
+        role: MemberRole,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        team: Option<String>,
+        /// Reviewers only: judge only changes in this file or folder. Repeat for more.
+        #[arg(long = "path", value_name = "PATH")]
+        paths: Vec<String>,
+        /// Another agent to talk to, besides the master and the own team. Repeat for more.
+        #[arg(long = "contact", value_name = "AGENT")]
+        contacts: Vec<String>,
+        /// Name of an instruction file; see `brigade role`.
+        #[arg(long)]
+        instructions: Option<String>,
+    },
+    Remove {
+        id: String,
+    },
+}
+#[derive(Subcommand)]
+enum RoleCmd {
+    /// Print the instructions and required steps.
+    Show { name: String },
+    /// Save instructions from a Markdown file. Use "-" for stdin. List items below "Before you
+    /// start" and "Before you submit" become required steps.
+    Set { name: String, file: PathBuf },
+}
+#[derive(Subcommand)]
+enum RuleCmd {
+    /// After a merge in one repository, start a PM of another repository.
+    Set {
+        id: String,
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        planner: String,
+        /// Only for changes in this file or folder. Repeat for more.
+        #[arg(long = "path", value_name = "PATH")]
+        paths: Vec<String>,
+        /// Not for changes that touch only this file or folder. Repeat for more.
+        #[arg(long = "ignore", value_name = "PATH")]
+        ignore: Vec<String>,
+    },
+    Remove {
+        id: String,
+    },
+}
+/// The goal of `brigade team suggest`.
+const TEAM_GOAL: &str = "Suggest the team for this workspace. Look at the files of every repository and at the shared documents. Then call team_propose one time.\n\nThink about: which repositories need the same feature, and a rule that starts the PM of the second one after a merge in the first; which folders handle sign-in, money, private data or the network, and a security agent for those paths; which required steps prevent expensive mistakes, such as reading an interface document before a change. Write short instructions with the real commands and file names of each repository. Keep the team small: every reviewer costs credits on every change it judges. Do not create tasks. Finish with task_submit.";
+#[derive(Subcommand)]
 enum KnowledgeCmd {
     Search { query: String },
     Proposals,
@@ -237,14 +336,17 @@ fn prompt(question: &str) -> Result<String> {
     );
     Ok(text.trim().into())
 }
-fn read_catalog(file: &Path) -> Result<Policy> {
-    let mut input = String::new();
+/// Text of a file, or of standard input for "-".
+fn read_input(file: &Path) -> Result<String> {
     if file == Path::new("-") {
-        io::stdin().read_to_string(&mut input)?;
-    } else {
-        input = fs::read_to_string(file)
-            .with_context(|| format!("read model catalog {}", file.display()))?;
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text)?;
+        return Ok(text);
     }
+    fs::read_to_string(file).with_context(|| format!("read {}", file.display()))
+}
+fn read_catalog(file: &Path) -> Result<Policy> {
+    let input = read_input(file)?;
     let policy: Policy = serde_yaml_ng::from_str(&input).context("parse model catalog")?;
     policy.validate()?;
     Ok(policy)
@@ -489,6 +591,86 @@ fn execute() -> Result<()> {
             },
         },
         Action::Reindex => Request::Reindex,
+        Action::Team { cmd } => match cmd {
+            TeamCmd::Suggest { wish } if wish.is_empty() => Request::Ask {
+                goal: TEAM_GOAL.into(),
+            },
+            TeamCmd::Suggest { wish } => Request::Ask {
+                goal: format!("{TEAM_GOAL}\n\nThe operator's wish: {wish}"),
+            },
+            TeamCmd::Show => Request::TeamProposals,
+            TeamCmd::Accept { id } => Request::TeamAccept { id },
+        },
+        Action::Agent { cmd } => {
+            let mut change = TeamChange::default();
+            match cmd {
+                AgentCmd::Set {
+                    id,
+                    role,
+                    repo,
+                    team,
+                    paths,
+                    contacts,
+                    instructions,
+                } => {
+                    let role = match role {
+                        MemberRole::Pm => Role::Pm,
+                        MemberRole::Developer => Role::Developer,
+                        MemberRole::Qa => Role::Qa,
+                        MemberRole::Security => Role::Security,
+                    };
+                    let member = Member {
+                        role,
+                        repo,
+                        team,
+                        paths,
+                        contacts,
+                        instructions,
+                    };
+                    change.agents.insert(id, member);
+                }
+                AgentCmd::Remove { id } => change.remove.push(id),
+            }
+            Request::TeamChange { change }
+        }
+        Action::Rule { cmd } => {
+            let mut change = TeamChange::default();
+            match cmd {
+                RuleCmd::Set {
+                    id,
+                    repo,
+                    planner,
+                    paths,
+                    ignore,
+                } => {
+                    let when = MergeCondition { paths, ignore };
+                    change.rules.insert(
+                        id,
+                        MergeTrigger {
+                            repo,
+                            planner,
+                            when,
+                        },
+                    );
+                }
+                RuleCmd::Remove { id } => change.remove_rules.push(id),
+            }
+            Request::TeamChange { change }
+        }
+        Action::Role { cmd } => match cmd {
+            RoleCmd::Show { name } => {
+                let v = ipc::call(&ws, Request::Instructions { name, text: None })?;
+                if cli.json {
+                    return output(v, true);
+                }
+                println!("{}", v["text"].as_str().unwrap_or_default());
+                return Ok(());
+            }
+            RoleCmd::Set { name, file } => Request::Instructions {
+                name,
+                text: Some(read_input(&file)?),
+            },
+        },
         Action::Knowledge { cmd } => match cmd {
             KnowledgeCmd::Search { query } => Request::Knowledge { query },
             KnowledgeCmd::Proposals => Request::Proposals,
@@ -508,17 +690,9 @@ fn execute() -> Result<()> {
                 return Ok(());
             }
             ConfigCmd::Gate { repo, command } => Request::Gate { repo, command },
-            ConfigCmd::Apply { file } => {
-                let mut text = String::new();
-                if file == Path::new("-") {
-                    io::stdin().read_to_string(&mut text)?;
-                } else {
-                    text = fs::read_to_string(file)?;
-                }
-                Request::Apply {
-                    settings: Box::new(serde_yaml_ng::from_str(&text)?),
-                }
-            }
+            ConfigCmd::Apply { file } => Request::Apply {
+                settings: Box::new(serde_yaml_ng::from_str(&read_input(&file)?)?),
+            },
             ConfigCmd::Set { pointer, value } => {
                 let mut cfg = ipc::call(&ws, Request::Config)?;
                 *cfg.pointer_mut(&pointer)

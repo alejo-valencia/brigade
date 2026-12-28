@@ -3,7 +3,7 @@
 use super::{gate, start, Host};
 use anyhow::{ensure, Context, Result};
 use brigade_core::{
-    config::{Autostart, Profile, QaPolicy, Role},
+    config::{Autostart, Profile, QaPolicy},
     git::{self, Change, Moved},
     store::{Card, Link, NewTask, QaOutcome, Rejection, Relation, State, Task, Wait, CORRECTIONS},
 };
@@ -43,7 +43,8 @@ impl Host {
     /// Why a submission may not merge yet, if QA has not passed this exact commit.
     pub(super) fn qa_refusal(&self, t: &Task) -> Result<Option<String>> {
         let repo = t.repo.as_deref().context("not a coding task")?;
-        let required = self.cfg.reviewers(repo);
+        let files = self.db.files(t.id)?;
+        let required = self.cfg.reviewers(repo, &files);
         if self.policy(t) != QaPolicy::BeforeMerge || required.is_empty() {
             return Ok(None);
         }
@@ -126,8 +127,10 @@ impl Host {
                 }
                 State::Queued => {
                     let relation = self.db.link(t.id)?.map(|l| l.relation);
+                    // The operator chose the merge rules, so their plans start too.
                     let ours = self.cfg.autostart == Autostart::All
-                        || matches!(relation, Some(Relation::Verifies | Relation::Corrects));
+                        || matches!(relation, Some(Relation::Verifies | Relation::Corrects))
+                        || self.db.trigger(t.id)?.is_some();
                     match self.wait(&t)? {
                         Some(Wait::Never(why)) => {
                             self.cancel(t.id, &format!("no longer needed: {why}"))?;
@@ -166,7 +169,8 @@ impl Host {
             return Ok(());
         }
         let repo = dev.repo.as_deref().context("not a coding task")?;
-        let required = self.cfg.reviewers(repo);
+        let files = self.db.files(dev.id)?;
+        let required = self.cfg.reviewers(repo, &files);
         let judged = self.db.reviews(dev, &required)?;
         let given = self.db.linked(Relation::Verifies, dev.id)?;
         let mut missing = Vec::new();
@@ -291,7 +295,8 @@ impl Host {
             State::Submitted if self.gates.contains_key(&t.id) => Some("running the tests".into()),
             State::Submitted => {
                 let repo = t.repo.as_deref().unwrap_or_default();
-                let required = self.cfg.reviewers(repo);
+                let files = self.db.files(t.id)?;
+                let required = self.cfg.reviewers(repo, &files);
                 let reviews = self.db.reviews(t, &required)?;
                 let blocked = reviews.iter().find(|r| r.outcome == QaOutcome::Blocked);
                 if self.cfg.repos.get(repo).is_some_and(|r| r.gate.is_empty()) {
@@ -373,7 +378,7 @@ impl Host {
         let repo = t.repo.clone().context("not a coding task")?;
         let agents: Vec<String> = self
             .cfg
-            .reviewers(&repo)
+            .reviewers(&repo, &self.db.files(id)?)
             .iter()
             .map(|s| (*s).to_owned())
             .collect();
@@ -402,7 +407,28 @@ impl Host {
         Ok(last)
     }
     /// Tell an agent what its checkout contains and what other tasks it depends on.
-    pub(super) fn context(&self, t: &Task) -> Result<String> {
+    /// `full` adds long material, such as a patch, that an agent needs only one time.
+    pub(super) fn context(&self, t: &Task, full: bool) -> Result<String> {
+        if let Some((source, _)) = self.db.trigger(t.id)? {
+            let work = self.db.task(source)?;
+            let repo = work.repo.as_deref().context("not a coding task")?;
+            let folder = self.ws.run_dir(t.id).join("source").join(repo);
+            let mut text = format!(
+                "This plan follows task {source}, which was merged in {repo}. A read-only copy of {repo} after that merge is in {}.\n",
+                folder.display()
+            );
+            if full {
+                let path = self.ws.root.join(&self.cfg.repos[repo].path);
+                let span = (work.base.as_deref(), work.sha.as_deref());
+                let (base, sha) = (
+                    span.0.context("missing base")?,
+                    span.1.context("missing commit")?,
+                );
+                let patch = git::published_patch(&path, base, sha, 20_000)?;
+                text.push_str(&format!("The merged change:\n```diff\n{patch}\n```\n"));
+            }
+            return Ok(text);
+        }
         let Some(link) = self.db.link(t.id)? else {
             return Ok(String::new());
         };
@@ -541,6 +567,7 @@ pub(super) fn undo(shared: &Arc<Mutex<Host>>, id: i64) -> Result<i64> {
     );
     let message = format!("Undo task {id}\n\nThis takes back commit {}.", span.1);
     let built = git::revert(&target, &branch, span, &message, &store);
+    let files = shared.lock().expect("host lock").db.files(id)?;
     let mut h = shared.lock().expect("host lock");
     h.checking.remove(&new);
     let failed = match built {
@@ -548,6 +575,7 @@ pub(super) fn undo(shared: &Arc<Mutex<Host>>, id: i64) -> Result<i64> {
             base, sha, stamp, ..
         }) => {
             h.db.built(new, &base, &sha, &stamp)?;
+            h.db.set_files(new, &files)?;
             let t = h.db.task(new)?;
             h.plan_reviews(&t)?;
             return Ok(new);
@@ -589,8 +617,4 @@ pub(crate) fn work(shared: &Arc<Mutex<Host>>, job: Job) {
             },
         );
     }
-}
-/// Roles that judge work. Only they may be the source of a verdict.
-pub(super) fn reviewer(role: &Role) -> bool {
-    *role == Role::Qa
 }

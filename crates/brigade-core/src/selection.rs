@@ -75,6 +75,7 @@ pub fn role_profile(role: &Role) -> Profile {
         Role::Master | Role::Pm => Profile::Deep,
         // QA is the last guard before a merge, so it does not default to the weakest level.
         Role::Developer | Role::Qa => Profile::Balanced,
+        Role::Security => Profile::Deep,
     }
 }
 
@@ -193,7 +194,7 @@ const PHRASES: &[&[&str]] = &[
 /// Estimate the difficulty from the words of a brief. This is a floor and a safety net: the
 /// planner also states a level, and the higher of the two applies.
 pub fn assess(role: &Role, title: &str, scope: &str) -> (Profile, &'static str) {
-    if matches!(role, Role::Master | Role::Pm) {
+    if role.plans() {
         return (
             Profile::Deep,
             "planning sets the direction for every other task",

@@ -157,20 +157,36 @@ pub enum Role {
     Pm,
     Developer,
     Qa,
+    /// Judges changes like QA, for the paths that its agent names.
+    Security,
 }
 impl Role {
+    /// Judges submissions and records verdicts.
+    pub fn reviews(&self) -> bool {
+        matches!(self, Self::Qa | Self::Security)
+    }
+    pub fn plans(&self) -> bool {
+        matches!(self, Self::Master | Self::Pm)
+    }
     pub fn name(&self) -> &'static str {
         match self {
             Self::Master => "master",
             Self::Pm => "pm",
             Self::Developer => "developer",
             Self::Qa => "qa",
+            Self::Security => "security",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        [Self::Master, Self::Pm, Self::Developer, Self::Qa]
-            .into_iter()
-            .find(|r| r.name() == s)
+        [
+            Self::Master,
+            Self::Pm,
+            Self::Developer,
+            Self::Qa,
+            Self::Security,
+        ]
+        .into_iter()
+        .find(|r| r.name() == s)
     }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -219,6 +235,32 @@ pub struct Agent {
     pub repo: Option<String>,
     pub driver: Driver,
     pub contacts: Vec<String>,
+    /// For a reviewer: judge only changes that touch these paths. Empty means every change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// Name of a file in `.brigade/roles`. The default is the name of the role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+/// Which merges start a plan in another repository. Empty lists mean no condition.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct MergeCondition {
+    /// At least one changed file is in one of these paths.
+    pub paths: Vec<String>,
+    /// Changes that touch only these paths do not count.
+    pub ignore: Vec<String>,
+}
+impl MergeCondition {
+    pub fn accepts(&self, files: &[String]) -> bool {
+        let inside = |scopes: &[String], file: &str| scopes.iter().any(|s| git::in_scope(s, file));
+        let mut counted = files.iter().filter(|f| !inside(&self.ignore, f));
+        if self.paths.is_empty() {
+            counted.next().is_some()
+        } else {
+            counted.any(|f| inside(&self.paths, f))
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -261,6 +303,8 @@ pub struct Limits {
 pub struct MergeTrigger {
     pub repo: String,
     pub planner: String,
+    #[serde(default)]
+    pub when: MergeCondition,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -282,6 +326,9 @@ pub struct Settings {
     pub limits: Limits,
     #[serde(default)]
     pub autostart: Autostart,
+    /// Roles whose proposed knowledge is accepted without the operator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knowledge_editors: Vec<Role>,
     pub max_runs: usize,
     pub max_minutes: u32,
     pub doc_paths: Vec<PathBuf>,
@@ -373,6 +420,8 @@ impl Settings {
                         repo: Some(repo.clone()),
                         driver: driver.clone(),
                         contacts,
+                        paths: vec![],
+                        instructions: None,
                     },
                 );
             }
@@ -385,6 +434,8 @@ impl Settings {
                 repo: None,
                 driver,
                 contacts: agents.keys().cloned().collect(),
+                paths: vec![],
+                instructions: None,
             },
         );
         let mut routing = BTreeMap::new();
@@ -434,6 +485,7 @@ impl Settings {
                 day_aic: Some(2000.0),
             },
             autostart: Autostart::QaAndFixes,
+            knowledge_editors: vec![],
             max_runs: 4,
             max_minutes: 30,
             doc_paths,
@@ -451,11 +503,18 @@ impl Settings {
             .and_then(|r| r.get(p))
             .with_context(|| format!("no route for {d}/{p}"))
     }
-    /// QA agents that judge every change in a repository.
-    pub fn reviewers(&self, repo: &str) -> BTreeSet<&str> {
+    /// Agents that must judge a change of these files. Without files: agents that judge every
+    /// change in the repository.
+    pub fn reviewers(&self, repo: &str, files: &[String]) -> BTreeSet<&str> {
         self.agents
             .iter()
-            .filter(|(_, a)| a.role == Role::Qa && a.repo.as_deref() == Some(repo))
+            .filter(|(_, a)| a.role.reviews() && a.repo.as_deref() == Some(repo))
+            .filter(|(_, a)| {
+                a.paths.is_empty()
+                    || files
+                        .iter()
+                        .any(|f| a.paths.iter().any(|scope| git::in_scope(scope, f)))
+            })
             .map(|(id, _)| id.as_str())
             .collect()
     }
@@ -556,6 +615,11 @@ impl Settings {
                         .is_some_and(|a| a.role == Role::Pm && a.repo.as_deref() != Some(&t.repo)),
                 "invalid cross-repository merge trigger {id}"
             );
+            let scopes = t.when.paths.iter().chain(&t.when.ignore);
+            ensure!(
+                scopes.into_iter().all(|p| git::valid_scope(p)),
+                "conditions of merge trigger {id} must be repository-relative files or folders"
+            );
         }
         for (name, h) in &self.harnesses {
             ensure!(
@@ -594,6 +658,20 @@ impl Settings {
                 a.contacts.iter().all(|s| self.agents.contains_key(s)),
                 "unknown contact for {id}"
             );
+            ensure!(
+                a.paths.is_empty() || a.role.reviews(),
+                "{id} has `paths`, but only QA and security agents use them"
+            );
+            ensure!(
+                a.paths.iter().all(|p| git::valid_scope(p)),
+                "`paths` of {id} must be repository-relative files or folders"
+            );
+            if let Some(name) = &a.instructions {
+                ensure!(
+                    ws.instructions(name)?.is_some(),
+                    "{id} needs .brigade/roles/{name}.md; add it with `brigade role set {name} <file>`"
+                );
+            }
             if let Driver::Custom(name) = &a.driver {
                 ensure!(
                     self.harnesses.contains_key(name),

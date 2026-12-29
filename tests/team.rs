@@ -255,6 +255,26 @@ fn continue_opens_the_same_conversation_and_checkout() {
 }
 
 #[test]
+fn a_new_model_in_the_file_of_main_applies_to_its_old_conversation() {
+    let s = team();
+    for (from, to) in [
+        ("does:", "model: big\ndoes:"),
+        ("model: big", "model: small"),
+    ] {
+        s.set("main", from, to);
+        s.ok("user", &["start", "web-dev", "Wait"]);
+        s.until("main", || {
+            s.file(".brigade/run/main/models").contains(&to[7..10])
+        });
+        s.ok("user", &["stop", "--all"]);
+    }
+    assert_eq!(s.file(".brigade/run/main/models"), "big\nsmall\n");
+    let conversations = s.file(".brigade/run/main/conversations");
+    let ids: Vec<_> = conversations.lines().collect();
+    assert!(ids.len() == 2 && ids[0] == ids[1], "{ids:?}");
+}
+
+#[test]
 fn an_agent_for_a_part_of_a_repository_starts_in_that_part_of_its_checkout() {
     let s = team();
     fs::create_dir(s.root.join("web/api")).unwrap();

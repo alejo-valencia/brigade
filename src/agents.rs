@@ -314,6 +314,9 @@ impl Team {
         if run.conversation.is_empty() {
             run.conversation = uuid::Uuid::new_v4().to_string();
             run.folder = self.root.join(&agent.folder);
+        }
+        if name == MAIN {
+            // Nobody chooses its model at a start, so its file decides, also for an old conversation.
             run.model.clone_from(&agent.model);
         }
         let prompt = run.prompt.take();

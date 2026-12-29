@@ -39,7 +39,14 @@ impl Agent {
         let (settings, text) = rest
             .and_then(|r| r.split_once("\n---"))
             .context("start the file with settings between two lines of ---")?;
-        let mut agent: Self = serde_yaml_ng::from_str(settings)?;
+        // People write sentences here, and a colon in a sentence is not valid YAML.
+        let sentence = |line: &str| {
+            let plain = line.strip_prefix("does:").map(str::trim);
+            let plain = plain.filter(|t| !t.starts_with(['"', '\'']));
+            plain.map_or(line.to_owned(), |t| format!("does: {t:?}"))
+        };
+        let settings: Vec<_> = settings.lines().map(sentence).collect();
+        let mut agent: Self = serde_yaml_ng::from_str(&settings.join("\n"))?;
         agent.name = name.into();
         agent.text = text.trim().into();
         Ok(agent)
@@ -252,6 +259,10 @@ mod tests {
             ("Builds the app", "Use SwiftUI.")
         );
         assert!(a.worktree && a.args.len() == 2 && a.model.is_none());
+        let colon = Agent::parse("pm", "---\ndoes: Plans a ticket: goal and \"steps\"\n---\n");
+        assert_eq!(colon.unwrap().does, "Plans a ticket: goal and \"steps\"");
+        let quoted = Agent::parse("pm", "---\ndoes: 'Plans: all'\n---\n");
+        assert_eq!(quoted.unwrap().does, "Plans: all");
         let wrong = Agent::parse("x", "---\nmodle: big\n---\n").unwrap_err();
         assert!(format!("{wrong:#}").contains("modle"), "{wrong:#}");
         assert!(Agent::parse("x", "Only text").is_err());

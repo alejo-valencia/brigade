@@ -145,17 +145,18 @@ pub fn watch(team: &Team) -> Result<()> {
             window = (total, panes);
             continue;
         }
-        let drawn = team.cards().and_then(|cards| {
-            if let Some(session) = Session::find(team)? {
-                if cards.iter().all(|c| c.pane.is_none()) {
-                    // The user left the main agent, and nobody else works.
-                    tmux(&["kill-session", "-t", &format!("={}", session.name)])?;
-                }
-                serve(team, &session, &cards, patience)?;
+        let cards = team.cards()?;
+        let mut lines = draw(team, &cards, &prefix, width, height);
+        if let Some(session) = Session::find(team)? {
+            if cards.iter().all(|c| c.pane.is_none()) {
+                // The user left the main agent, and nobody else works.
+                tmux(&["kill-session", "-t", &format!("={}", session.name)])?;
             }
-            Ok(draw(team, &cards, &prefix, width, height))
-        });
-        let lines = drawn.unwrap_or_else(|e| wrap(&format!("{e:#}"), width, height));
+            if let Err(problem) = serve(team, &session, &cards, patience) {
+                let place = lines.len().saturating_sub(4);
+                lines.splice(place.., wrap(&format!("Problem: {problem:#}"), width, 4));
+            }
+        }
         if lines != last {
             print!("\x1b[?25l\x1b[H\x1b[2J{}", lines.join("\r\n"));
             stdout().flush()?;

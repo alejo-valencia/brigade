@@ -184,7 +184,8 @@ impl Session {
     }
     /// Type a message into a terminal. Returns false if it must wait, because a person types there
     /// or a question is open.
-    pub fn deliver(&self, pane: &str, text: &str) -> Result<bool> {
+    pub fn deliver(&self, terminal: &Pane, text: &str) -> Result<bool> {
+        let pane = terminal.id.as_str();
         let mut line = input_line(pane)?;
         let draft = line.starts_with(&format!("{PROMPT} "));
         if draft && self.away()? > 30 {
@@ -197,16 +198,23 @@ impl Session {
             return Ok(false);
         }
         let buffer = format!("brigade-{}", std::process::id());
-        run(&["load-buffer", "-b", &buffer, "-"], text)?;
+        // Copilot shows a list for a word such as @file, and Enter selects an item from it. A space
+        // closes the list.
+        run(&["load-buffer", "-b", &buffer, "-"], &format!("{text} "))?;
         tmux(&["paste-buffer", "-p", "-d", "-b", &buffer, "-t", pane])?;
         // An immediate Enter would be a part of the pasted text.
         sleep(Duration::from_millis(400));
-        tmux(&["send-keys", "-t", pane, "Enter"])?;
-        if draft {
+        for _ in 0..3 {
+            tmux(&["send-keys", "-t", pane, "Enter"])?;
             sleep(Duration::from_millis(400));
-            if input_line(pane)? == PROMPT {
-                tmux(&["send-keys", "-t", pane, "C-s"])?;
+            let screen = screen(terminal)?;
+            let typed = input_area(&screen).map(|i| screen[i][PROMPT.len()..].trim());
+            if !typed.is_some_and(|t| !t.is_empty() && text.starts_with(t)) {
+                break;
             }
+        }
+        if draft && input_line(pane)? == PROMPT {
+            tmux(&["send-keys", "-t", pane, "C-s"])?;
         }
         Ok(true)
     }
@@ -256,13 +264,16 @@ fn input_line(pane: &str) -> Result<String> {
     let line = tmux(&["capture-pane", "-p", "-t", pane, "-S", y, "-E", y])?;
     Ok(line.trim_end().into())
 }
+/// The first line of the input area: a prompt sign below a line across the screen.
+fn input_area(screen: &[String]) -> Option<usize> {
+    let rule = |l: &String| l.chars().all(|c| c == '─');
+    let input = |i: &usize| screen[*i].starts_with(PROMPT) && rule(&screen[i - 1]);
+    (1..screen.len()).rev().find(input)
+}
 /// The part of a screen that is worth reading, without frames and the input area.
 pub fn readable(screen: &[String]) -> String {
     let frame = |c: char| c == ' ' || ('\u{2500}'..='\u{257f}').contains(&c);
-    let rule = |l: &String| l.chars().all(|c| c == '─');
-    let input = |i: &usize| screen[*i].starts_with(PROMPT) && rule(&screen[i - 1]);
-    let input = (1..screen.len()).rev().find(input);
-    let end = input.map_or(screen.len(), |i| i - 1);
+    let end = input_area(screen).map_or(screen.len(), |i| i - 1);
     let lines = screen[..end].iter().map(|l| l.trim_matches(frame));
     lines
         .filter(|l| !l.is_empty())

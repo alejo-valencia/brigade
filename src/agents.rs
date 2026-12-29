@@ -26,6 +26,8 @@ pub struct Run {
     pub folder: PathBuf,
     pub model: Option<String>,
     pub checkout: Option<Checkout>,
+    /// The credits of this conversation that a stop reported already.
+    credits: f64,
 }
 /// A Git worktree of an agent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -176,15 +178,16 @@ impl Team {
         ensure!(folder.is_dir(), "{} does not exist", folder.display());
         let from = sender();
         let text = format!("Message from {from}:\n{}", order.work.trim());
-        let mut run = match self.last_run(name).filter(|_| order.again) {
-            Some(last) => {
+        let mut run = match self.last_run(name) {
+            Some(last) if order.again => {
                 if let Some(c) = &last.checkout {
                     c.open()?;
                 }
                 last
             }
-            None => {
-                if let Some(old) = self.last_run(name).and_then(|r| r.checkout) {
+            None if order.again => bail!("{name} has no earlier conversation"),
+            earlier => {
+                if let Some(old) = earlier.and_then(|r| r.checkout) {
                     old.close()?;
                 }
                 let checkout = if agent.worktree {
@@ -193,9 +196,14 @@ impl Team {
                     ensure!(order.at.is_none(), "{name} has no checkout of its own");
                     None
                 };
+                // The folder of an agent can be a part of its repository.
+                let inside = |c: &Checkout| -> Result<PathBuf> {
+                    Ok(c.path.join(git(&folder, &["rev-parse", "--show-prefix"])?))
+                };
+                let own = checkout.as_ref().map(inside).transpose()?;
                 Run {
                     conversation: uuid::Uuid::new_v4().to_string(),
-                    folder: checkout.as_ref().map_or(folder, |c| c.path.clone()),
+                    folder: own.unwrap_or(folder),
                     checkout,
                     ..Run::default()
                 }
@@ -230,10 +238,13 @@ impl Team {
         ))
     }
     pub fn stop(&self, name: &str) -> Result<String> {
-        self.agent(name)?;
         let session = Session::find(self)?;
         let panes = session.map_or(Ok(Vec::new()), |s| s.panes())?;
         let open: Vec<_> = panes.iter().filter(|p| p.agent == name).collect();
+        let run = self.last_run(name);
+        if open.is_empty() && run.is_none() {
+            self.agent(name)?;
+        }
         for pane in &open {
             tmux(&["kill-pane", "-t", &pane.id])?;
         }
@@ -243,12 +254,12 @@ impl Team {
         let mut said = vec![if open.is_empty() {
             format!("{name} was not open.")
         } else {
-            let used = self.used(name);
+            let used = self.used(name)?;
             let used = used.map_or(String::new(), |c| format!("It used {c:.1} AI credits."));
             self.record(Kind::Stop, &sender(), name, &used)?;
             format!("Stopped {name}. {used}").trim_end().into()
         }];
-        if let Some(checkout) = self.last_run(name).and_then(|r| r.checkout) {
+        if let Some(checkout) = run.and_then(|r| r.checkout) {
             said.push(checkout.close()?);
         }
         said.retain(|s| !s.is_empty());
@@ -274,16 +285,22 @@ impl Team {
         }
         Ok(said.join("\n"))
     }
-    /// Copilot writes the credits of a session when it ends.
-    fn used(&self, name: &str) -> Option<f64> {
+    /// The credits since the last start. Copilot writes the total of the conversation when it ends.
+    fn used(&self, name: &str) -> Result<Option<f64>> {
+        let file = self.run_dir(name).join("usage.json");
         for _ in 0..30 {
-            if let Ok(text) = fs::read(self.run_dir(name).join("usage.json")) {
-                let usage: serde_json::Value = serde_json::from_slice(&text).ok()?;
-                return Some(usage["totalNanoAiu"].as_f64()? / 1e9).filter(|c| *c > 0.0);
+            let text = fs::read(&file).unwrap_or_default();
+            let usage: serde_json::Value = serde_json::from_slice(&text).unwrap_or_default();
+            let total = usage["totalNanoAiu"].as_f64().map(|n| n / 1e9);
+            if let (Some(total), Some(mut run)) = (total, self.last_run(name)) {
+                let used = total - run.credits;
+                run.credits = total;
+                self.save_run(name, &run)?;
+                return Ok(Some(used).filter(|c| *c > 0.0));
             }
             sleep(Duration::from_millis(100));
         }
-        None
+        Ok(None)
     }
     /// Become the Copilot session of an agent. This runs in its tmux window.
     pub fn run_agent(&self, name: &str) -> Result<()> {

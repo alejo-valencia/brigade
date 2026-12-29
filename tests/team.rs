@@ -10,11 +10,13 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --interactive) first="$2"; shift ;;
     --session-id) echo "$2" >> "$notes/conversations"; shift ;;
+    --usage-output-file) usage="$2"; shift ;;
     --model) echo "$2" >> "$notes/models"; shift ;;
     --fail) echo "error: this robot is broken"; exit 1 ;;
   esac
   shift
 done
+trap 'n=$(wc -l < "$notes/conversations"); echo "{\"totalNanoAiu\":$((n * 2500000000))}" > "$usage"; exit' EXIT HUP
 hear() {
   printf '%s\n' "$1" >> "$notes/heard"
   printf '%s\n' "$1" | sed -n 's/^DO: //p' | while IFS= read -r line; do bash -c "$line" < /dev/null; done
@@ -225,24 +227,38 @@ fn stop_keeps_work_and_removes_what_nobody_needs() {
 #[test]
 fn continue_opens_the_same_conversation_and_checkout() {
     let s = team();
+    let new = s.refused("main", &["start", "web-dev", "--continue", "More"]);
+    assert!(new.contains("no earlier conversation"), "{new}");
     s.ok("main", &["start", "web-dev", BUILD]);
     s.until("commit", || s.heard("main").contains("Done"));
-    s.ok("main", &["stop", "web-dev"]);
-    s.ok(
-        "main",
-        &[
-            "start",
-            "web-dev",
-            "--continue",
-            "Half must be 50\nDO: cat fares.txt > seen.txt",
-        ],
-    );
+    let said = s.ok("main", &["stop", "web-dev"]);
+    assert!(said.contains("It used 2.5 AI credits."), "{said}");
+    let work = "- Half must be 50\nDO: cat fares.txt > seen.txt";
+    s.ok("main", &["start", "web-dev", "--continue", work]);
     s.until("the earlier file", || {
         s.file(".brigade/worktrees/web-dev-1/seen.txt") == "half\n"
     });
     let conversations = s.file(".brigade/run/web-dev/conversations");
     let ids: Vec<_> = conversations.lines().collect();
     assert!(ids.len() == 2 && ids[0] == ids[1], "{ids:?}");
+    // Copilot reports 5 credits for the whole conversation now.
+    let said = s.ok("main", &["stop", "web-dev"]);
+    assert!(said.contains("It used 2.5 AI credits."), "{said}");
+}
+
+#[test]
+fn an_agent_for_a_part_of_a_repository_starts_in_that_part_of_its_checkout() {
+    let s = team();
+    fs::create_dir(s.root.join("web/api")).unwrap();
+    fs::write(s.root.join("web/api/main.js"), "").unwrap();
+    s.git("web", &["add", "."]);
+    s.git("web", &["commit", "-qm", "Add the API"]);
+    s.set("web-dev", "folder: \"web\"", "folder: web/api");
+    s.ok("main", &["start", "web-dev", "Look\nDO: ls > seen.txt"]);
+    s.until("the file", || {
+        s.file(".brigade/worktrees/web-dev-1/api/seen.txt")
+            .contains("main.js")
+    });
 }
 
 #[test]
@@ -256,6 +272,8 @@ fn problems_are_visible_and_stay_with_one_agent() {
     let said = s.refused("main", &["start", "web-dev", "Build"]);
     assert!(said.contains("this robot is broken"), "{said}");
     assert_eq!(s.state("web-dev"), "ended with an error");
+    assert!(s.ok("main", &["stop", "web-dev"]).starts_with("Stopped"));
+    s.ok("main", &["start", "ios-dev", "Build"]);
     s.set("ios-dev", "does:", "dose:");
     let list = s.ok("user", &["list"]);
     assert!(
@@ -271,6 +289,9 @@ fn problems_are_visible_and_stay_with_one_agent() {
         ],
     );
     s.until("message", || s.heard("main").contains("I still work"));
+    // Everybody can stop an open agent, also with a mistake in its file.
+    let said = s.ok("main", &["stop", "ios-dev"]);
+    assert!(said.starts_with("Stopped ios-dev."), "{said}");
 }
 
 #[test]

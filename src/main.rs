@@ -30,6 +30,7 @@ enum Action {
     Start {
         agent: String,
         /// Use - to read it from standard input
+        #[arg(allow_hyphen_values = true)]
         work: String,
         #[arg(long)]
         model: Option<String>,
@@ -37,13 +38,14 @@ enum Action {
         #[arg(long, value_name = "COMMIT")]
         at: Option<String>,
         /// Open its last conversation and checkout again
-        #[arg(long = "continue")]
+        #[arg(long = "continue", conflicts_with = "at")]
         again: bool,
     },
     /// Send a message to an open agent, or to `user`
     Send {
         to: String,
         /// Use - to read it from standard input
+        #[arg(allow_hyphen_values = true)]
         message: String,
     },
     /// Show the screen of an agent

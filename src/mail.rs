@@ -85,6 +85,9 @@ impl Team {
     fn queue(&self, to: &str, text: &str) -> Result<()> {
         let folder = self.dir.join("run/waiting");
         fs::create_dir_all(&folder)?;
+        // Other control characters would be keys in the terminal.
+        let plain = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
+        let text: String = text.chars().filter(plain).collect();
         // The names sort by time.
         let id = uuid::Uuid::now_v7();
         Ok(fs::write(folder.join(format!("{to}.{id}")), text)?)
@@ -114,7 +117,7 @@ impl Team {
         let Some(pane) = session.pane(to)?.filter(|_| !files.is_empty()) else {
             return Ok(());
         };
-        if session.deliver(&pane.id, &text)? {
+        if session.deliver(&pane, &text)? {
             for file in files {
                 fs::remove_file(file)?;
             }

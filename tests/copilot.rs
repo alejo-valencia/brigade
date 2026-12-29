@@ -154,6 +154,13 @@ fn a_team_of_real_copilot_sessions_works_together() {
         .ok("main", &["read", "web-dev"])
         .contains("Children pay half."));
 
+    // Copilot shows a list for a word that starts with @. The message must leave the input line.
+    let last_word = "- Read @web/README.md";
+    s.ok("web-dev", &["send", "main", last_word]);
+    s.until("message with a file name", || {
+        conversation("main", last_word).is_some()
+    });
+
     // A stopped agent continues with everything that it knew.
     let said = s.ok("main", &["stop", "web-dev"]);
     assert!(said.contains("brigade/web-dev-1 stays"), "{said}");

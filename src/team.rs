@@ -109,7 +109,13 @@ impl Team {
             "/run/\n/worktrees/\n/messages.jsonl\n",
         )?;
         let does = "Talks with the user, plans the work and leads the team";
-        fs::write(agents.join("main.md"), format!("---\ndoes: {does}\n---\n"))?;
+        fs::write(
+            agents.join("main.md"),
+            format!(
+                "---\ndoes: {does}\n---\n{}",
+                include_str!("templates/main.md")
+            ),
+        )?;
         let mut names = vec![MAIN.to_owned()];
         for repo in repos {
             let plain = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };

@@ -72,7 +72,7 @@ fn draw(team: &Team, cards: &[Card], prefix: &str, width: usize, height: usize) 
         lines.push(String::new());
     }
     let keys = [
-        format!("{prefix} 0-9: open an agent"),
+        format!("{prefix} 0-9, or a click below: open an agent"),
         format!("{prefix} d: leave, the team continues"),
     ];
     let mut free = height.saturating_sub(lines.len() + keys.len() + 3);

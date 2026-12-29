@@ -146,8 +146,14 @@ impl Session {
         launch(team, &args, MAIN, &team.root)?;
         let session = Self { name };
         let root = team.root.to_string_lossy();
-        // The usual limit of 10 characters cuts the name of the session.
-        for [option, value] in [["@brigade", &root], ["status-left-length", "40"]] {
+        let options = [
+            ["@brigade", &root],
+            // Without the mouse, the scroll wheel puts old prompts into the input line of Copilot.
+            ["mouse", "on"],
+            // The usual limit of 10 characters cuts the name of the session.
+            ["status-left-length", "40"],
+        ];
+        for [option, value] in options {
             tmux(&["set-option", "-t", &session.target(""), option, value])?;
         }
         Ok(session)

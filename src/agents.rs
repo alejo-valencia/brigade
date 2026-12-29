@@ -360,6 +360,8 @@ impl Team {
             copilot.arg("--no-ask-user");
             // A moving picture in the header would look like work.
             copilot.env("COPILOT_MASCOT_BLINK", "0");
+            // Its messages go to other agents, so each finished turn is not news for the user.
+            copilot.env("COPILOT_DISABLE_DESKTOP_NOTIFICATIONS", "1");
         }
         if let Some(model) = &run.model {
             copilot.args(["--model", model]);

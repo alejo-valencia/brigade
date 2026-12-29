@@ -1,0 +1,110 @@
+# How Brigade works
+
+Brigade opens terminals and carries messages. The agents make all decisions, and the rules are text. This page is for people who want to change Brigade or find the cause of a problem. To use Brigade, read the [README](../README.md).
+
+## Parts
+
+| File | Job |
+| --- | --- |
+| `src/main.rs` | The commands |
+| `src/team.rs` | The team files, `brigade init`, and the instructions for each session |
+| `src/agents.rs` | Start, continue and stop an agent, with its Git worktree and its credits |
+| `src/tmux.rs` | The tmux session, its windows, and the typing into a terminal |
+| `src/mail.rs` | Messages, messages that wait, and notes about silent agents |
+| `src/watch.rs` | The list beside the main agent. It also delivers the messages that wait |
+| `src/templates/` | The default rules, and the text that each agent gets |
+
+There is no background service, no database and no network port. tmux keeps the terminals open after you leave. tmux also knows which agents are open, so the list is correct after a crash too.
+
+## Files in a workspace
+
+```text
+.brigade/
+  TEAM.md                      your rules
+  agents/<name>.md             your agents
+  messages.jsonl               the log: one line for each start, message, note and stop
+  run/<name>/run.json          the last session: conversation, work, folder and branch
+  run/<name>/brigade.instructions.md   the text that Copilot loads for this agent
+  run/<name>/usage.json        the credits. Copilot writes them when a session ends
+  run/waiting/                 messages that are not in a terminal yet
+  worktrees/<name>-<number>/   the checkouts
+```
+
+`brigade init` writes a `.gitignore` file, so that you can commit `TEAM.md` and `agents/` without the other files.
+
+## What happens when an agent starts
+
+1. Brigade reads the file of the agent. It opens the tmux session if it is not open.
+2. With `worktree: true`, it creates a Git worktree on a new branch `brigade/<name>-<number>`. The worktree starts at the present commit of the repository, or at `--at`.
+3. It saves the work and a new conversation ID, and writes an entry in the log.
+4. It opens a tmux window. The hidden command `brigade run-agent <name>` writes the instruction file and then becomes the Copilot process:
+
+   ```text
+   copilot --allow-all --session-id <id> --usage-output-file <file> --no-ask-user
+           [--model <name>] [your args] --interactive "Message from main: ..."
+   ```
+
+5. After about one second, it checks that the program still runs. If not, it shows the error.
+
+`--continue` uses the saved conversation ID and the same checkout again.
+
+The instruction file contains the text of `src/templates/agent.md`, then `TEAM.md`, then the text of the agent. Copilot loads it through `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` as a part of the system prompt. Thus the rules stay when Copilot shortens a long conversation. The main agent does not get `--no-ask-user`, because you are at its terminal.
+
+## What happens to a message
+
+1. `brigade send` writes the message to the log and to `run/waiting/`.
+2. It reads the line with the cursor in the terminal of the receiver. If that line has only the prompt sign, it pastes the text and presses Enter. A busy agent reads the message during its present turn. An idle agent starts a new turn.
+3. If you type there, or if a question is open, the message waits. The list tries again each second.
+4. If there is a draft and you pressed no key in the team for 30 seconds, Brigade sets the draft aside and sends the message. Copilot gives the draft back.
+
+Messages that wait for the same agent go together, so they start only one turn. Brigade removes control characters, because a terminal reads them as keys.
+
+## What happens when an agent is silent
+
+An agent owes an answer if the last log entry about it is work or a message *for* it. If it owes an answer and its terminal does not change for 20 seconds, the sender gets a note with the end of the screen. If the sender is not open, the main agent gets the note. This also reports errors that Copilot shows on its screen, for example a wrong model name.
+
+## What happens when an agent stops
+
+Brigade closes the window and reads the credits. `git worktree remove` deletes the checkout only if all files are committed. The branch goes only if it is merged or has no commits of its own. In all other cases, the work stays and `brigade stop` tells you where it is.
+
+## Decisions
+
+| Decision | Reason |
+| --- | --- |
+| Rules are text. The code does not check them | Agents can use their judgment, and you can change a rule in one minute. The earlier strict version enforced rules in code. Three of the five problems in its first full test came from that code, not from the agents |
+| A message is typed into the terminal | It works for busy and idle sessions, and you see each message. The sender needs only a shell |
+| Each developer works in its own Git worktree | Two agents in one folder overwrite each other's files. All worktrees share the branches of the repository, so QA can check a commit directly |
+| Agents start with `--allow-all` | Nobody is at their terminals to answer a question |
+| The main agent does not write code by default | With an earlier text, it worked alone and forgot the other rules in 3 of 4 trials. You can change this in `agents/main.md` |
+
+## What the code expects from Copilot and tmux
+
+These facts are true for Copilot CLI 1.0.123 and tmux 3.8. If a new version of Copilot causes a problem, run the test with the real CLI first.
+
+| Fact | Used for |
+| --- | --- |
+| The input line starts with `❯` and is below a line of `─` | Typing messages, and reading a screen without the input area |
+| Enter during a turn adds the message to that turn | Messages for busy agents |
+| Files named `*.instructions.md` with `applyTo: "**"` in `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` become a part of the system prompt | The rules |
+| `--session-id` starts a conversation or continues it | `--continue` |
+| The usage file has the total of the conversation. Copilot writes it also after a hard stop | The credits of each session |
+| The footer shows `Session: <number> AIC used` | The credits in the list |
+| `ctrl+s` sets a draft aside | Drafts that somebody forgot |
+| A word such as `@file` opens a list, and Enter selects an item | A space after each message closes the list |
+| `COPILOT_MASCOT_BLINK=0` stops the animation in the header | The idle time of an agent |
+| A new folder shows `Do you trust the files in this folder?` | Brigade answers it for the agents that it starts |
+
+## Known limits
+
+- An agent can forget or misunderstand a rule. Nothing stops it.
+- Each program that runs as your user can send a message in the name of an agent. A message is not a proof.
+- The list delivers messages that wait and reports silent agents. If you close it, run `brigade` again.
+- A team works on one computer.
+
+## Tests
+
+`cargo test` starts a small robot instead of Copilot, in a private tmux server. It covers the start, messages, drafts, silent agents, checkouts, credits and errors.
+
+`cargo test --test copilot -- --ignored` starts the real Copilot CLI with a small model on your computer. It needs no account and no credits. It checks the facts in the table above that matter most: the rules in the system prompt, a message to a busy session, a message that ends with a file name, the trust question, and a continued conversation.
+
+These tests do not show if real models follow the default rules. If you change a file in `src/templates/`, try it with real models before you publish it.

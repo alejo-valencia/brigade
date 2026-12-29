@@ -29,13 +29,15 @@ brew install tmux
 cargo install --locked --git https://github.com/alejo-valencia/brigade
 ```
 
+To update Brigade, run the second command again.
+
 Go to the folder that contains your repositories, or to one repository. Then run:
 
 ```sh
 brigade
 ```
 
-The first time, Brigade creates the team files. After that, it opens tmux with the main agent and the list of agents:
+The first time, Brigade asks you and then creates the team files. After that, it opens tmux with the main agent and the list of agents:
 
 ```text
  ❯ Add discounts to the website.                      │ 0 main     open, 9.8 AIC
@@ -54,7 +56,7 @@ The first time, Brigade creates the team files. After that, it opens tmux with t
 ──────────────────────────────────────────────────────│ ctrl+b d: leave, the team continues
 ```
 
-Write your goal to the main agent. Press <kbd>ctrl</kbd>+<kbd>b</kbd> and then a number to open an agent. Press <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>d</kbd> to leave. The team continues, and `brigade` brings you back.
+Write your goal to the main agent. To open an agent, click its name in the bottom line, or press <kbd>ctrl</kbd>+<kbd>b</kbd> and then its number. Press <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>d</kbd> to leave. The team continues, and `brigade` brings you back.
 
 ## Write your rules
 
@@ -99,7 +101,7 @@ args: [--reasoning-effort, high]
 | `does` | One line for the list, so that you and the other agents know what this agent is for |
 | `folder` | Where it works, from the folder that contains `.brigade` |
 | `worktree` | `true` gives each new work its own Git worktree and branch. Then two agents do not overwrite each other's files |
-| `model` | A Copilot model. Without it, your Copilot settings decide |
+| `model` | A Copilot model. Without it, your Copilot settings decide. A strong default model makes a team expensive |
 | `args` | More options for `copilot`, for example `--deny-tool=shell(git push)` |
 
 The text below the settings is for this agent only.
@@ -117,7 +119,7 @@ You and the agents use the same commands.
 | `brigade send web-dev "..."` | Sends a message. `brigade send user "..."` shows you a notification |
 | `brigade read web-dev` | Shows the screen of an agent |
 | `brigade stop web-dev` | Closes an agent. `brigade stop --all` closes the team |
-| `brigade log` | Shows the last messages |
+| `brigade log` | Shows the last 20 messages. `-n 50` shows more |
 
 `brigade start` has three options:
 
@@ -128,7 +130,7 @@ You and the agents use the same commands.
 ## What Brigade does for the team
 
 - **It types messages into the terminal of an agent.** A busy agent reads a message during its work. If you type there, the message waits until your input line is free.
-- **It tells the team about silence.** If an agent stops and sends no message, the agent that gave it the work gets a note with the end of its screen.
+- **It tells the team about silence.** If an agent stops and sends no message, the agent that gave it the work gets a note after 20 seconds, with the end of its screen.
 - **It keeps the work.** When an agent stops, its commits stay on its branch. Brigade removes a checkout only if it has no uncommitted files, and a branch only if it is merged or has no commits of its own.
 - **It gives each agent the rules as a part of its session.** They stay there when a long conversation is shortened.
 
@@ -149,10 +151,12 @@ Use one agent for small work. Use a team if the work is large, if parts of it ca
 
 - Supported now: macOS with the GitHub Copilot CLI. Tested with Copilot CLI 1.0.123 and tmux 3.8.
 - Brigade answers Copilot's question "Do you trust the files in this folder?" for the agents that it starts. You answer it for the main agent.
-- Copilot's command sandbox must be off, which is its default. With the sandbox, agents cannot reach tmux.
+- Copilot's command sandbox must be off, which is its default. With the sandbox, agents cannot use Brigade. Then they see `Operation not permitted`.
 - An earlier version enforced tests, QA, scopes and credit limits in code. It is still available as the tag [`strict-version`](https://github.com/alejo-valencia/brigade/tree/strict-version).
 
 ## Work on Brigade
+
+[How Brigade works](docs/architecture.md) explains the parts, the decisions, and what the code expects from Copilot.
 
 ```sh
 cargo test                                   # a robot plays Copilot in a private tmux server

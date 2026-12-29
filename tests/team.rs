@@ -147,7 +147,7 @@ fn a_person_opens_the_team_and_messages_wait_while_the_person_types() {
     assert!(s.person_sees("without a question"));
     s.person_types(&["Enter"]);
     s.until("team", || {
-        s.person_sees("ctrl+b 0-9: open an agent") && s.person_sees("❯")
+        s.person_sees("ctrl+b 0-9, or a click below") && s.person_sees("❯")
     });
     assert!(s.person_sees("ios-qa   not open"));
     s.person_types(&["-l", "half a sentence"]);

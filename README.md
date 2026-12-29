@@ -50,7 +50,7 @@ The first time, Brigade creates the team files. After that, it opens tmux with t
                                                       │   Check brigade/web-dev-1
                                                       │   branch brigade/web-qa-1
 ──────────────────────────────────────────────────────│
-❯                                                     │ ctrl+b 0-9: open an agent
+❯                                                     │ ctrl+b 0-9, or a click below
 ──────────────────────────────────────────────────────│ ctrl+b d: leave, the team continues
 ```
 

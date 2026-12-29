@@ -106,6 +106,8 @@ args: [--reasoning-effort, high]
 
 The text below the settings is for this agent only.
 
+**Keep the cost low.** A new session sends 25,000 to 40,000 tokens before its first step, so the model matters for small steps too. When the context window of a session is full, Copilot removes old parts and saves the conversation again, which costs much more than a normal step. For a large review, `--context long_context` can be cheaper if your model has the same price for both windows. `/model` in Copilot shows the prices.
+
 ## Tickets
 
 If you give your team more than one piece of work, let the main agent write tickets. A ticket is a file in `.brigade/tickets`, for example `014-balance.md`:
@@ -126,6 +128,8 @@ The list beside the main agent shows all tickets that are not `done` or `dropped
 - `pm` adds the plan. A developer builds it. `qa` checks it. Each of them changes `state` and `agent`.
 - At most two tickets are in work at the same time.
 ```
+
+If several tickets are in work, add `--no-ask-user` to the `args` of `main`. A question form holds the messages of the other agents until you answer it.
 
 ## Commands
 

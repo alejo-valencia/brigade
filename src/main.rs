@@ -1,6 +1,7 @@
 mod agents;
 mod mail;
 mod team;
+mod tickets;
 mod tmux;
 mod watch;
 use agents::Start;
@@ -141,6 +142,13 @@ fn list(team: &Team) -> Result<()> {
         if card.agent.name != MAIN && card.run.is_some() {
             println!("  work: {}", card.details().join("\n  "));
         }
+    }
+    let tickets = team.tickets();
+    if !tickets.is_empty() {
+        println!("open tickets:");
+    }
+    for ticket in tickets {
+        println!("  {}: {}", ticket.head(), ticket.title);
     }
     Ok(())
 }

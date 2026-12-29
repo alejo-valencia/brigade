@@ -130,7 +130,7 @@ fn a_team_of_real_copilot_sessions_works_together() {
     // Brigade answers the trust question for its agents. The rules are a part of the session.
     s.until("commit", || {
         s.branches("web").len() == 2
-            && s.git("web", &["log", "--oneline", "brigade/web-dev-1"])
+            && s.git("web", &["log", "--oneline", "brigade/web-dev.1"])
                 .contains("discounts")
     });
     let start = conversation("web-dev", "Message from main").unwrap();
@@ -163,7 +163,7 @@ fn a_team_of_real_copilot_sessions_works_together() {
 
     // A stopped agent continues with everything that it knew.
     let said = s.ok("main", &["stop", "web-dev"]);
-    assert!(said.contains("brigade/web-dev-1 stays"), "{said}");
+    assert!(said.contains("brigade/web-dev.1 stays"), "{said}");
     s.ok(
         "main",
         &["start", "web-dev", "--continue", "QA found a mistake."],

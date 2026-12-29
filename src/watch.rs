@@ -75,8 +75,27 @@ fn draw(team: &Team, cards: &[Card], prefix: &str, width: usize, height: usize) 
         format!("{prefix} 0-9, or a click below: open an agent"),
         format!("{prefix} d: leave, the team continues"),
     ];
-    let mut free = height.saturating_sub(lines.len() + keys.len() + 3);
+    // Tickets get up to two thirds of the free lines, and messages get the rest.
+    let free = height.saturating_sub(lines.len() + keys.len() + 3);
+    let tickets = team.tickets();
     let mut shown = Vec::new();
+    for (i, t) in tickets.iter().enumerate() {
+        let mut ticket = vec![cut(&t.head(), width)];
+        ticket.extend(small(&t.title));
+        if shown.len() + ticket.len() > free * 2 / 3 {
+            shown.push(dim(&format!("and {} more", tickets.len() - i)));
+            break;
+        }
+        shown.extend(ticket);
+    }
+    let mut free = free;
+    if !shown.is_empty() {
+        free = free.saturating_sub(shown.len() + 2);
+        lines.push(bold("Tickets"));
+        lines.append(&mut shown);
+        lines.push(String::new());
+    }
+    let mut messages = Vec::new();
     for e in team.entries().iter().rev() {
         let action = if e.kind == Kind::Stop {
             "stopped"
@@ -90,11 +109,11 @@ fn draw(team: &Team, cards: &[Card], prefix: &str, width: usize, height: usize) 
             break;
         }
         free -= message.len();
-        shown.push(message);
+        messages.push(message);
     }
-    if !shown.is_empty() {
+    if !messages.is_empty() {
         lines.push(bold("Messages"));
-        lines.extend(shown.into_iter().rev().flatten());
+        lines.extend(messages.into_iter().rev().flatten());
     }
     lines.resize(height.saturating_sub(keys.len()), String::new());
     lines.extend(keys.iter().map(|k| dim(&cut(k, width))));

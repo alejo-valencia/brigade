@@ -88,7 +88,7 @@ fn an_agent_works_in_its_own_checkout_and_reports_to_main() {
     let s = team();
     fs::write(s.root.join(".brigade/TEAM.md"), "Prices are in cents.\n").unwrap();
     let said = s.ok("main", &["start", "web-dev", "--model", "small", BUILD]);
-    assert!(said.contains("branch brigade/web-dev-1"), "{said}");
+    assert!(said.contains("branch brigade/web-dev.1"), "{said}");
     s.until("report in main", || {
         s.heard("main")
             .contains("Message from web-dev:\nDone, tests pass")
@@ -101,12 +101,12 @@ fn an_agent_works_in_its_own_checkout_and_reports_to_main() {
     for text in [
         "You are `web-dev`",
         "Prices are in cents.",
-        "`brigade/web-dev-1`",
+        "`brigade/web-dev.1`",
     ] {
         assert!(rules.contains(text), "{text} is missing in {rules}");
     }
     assert_eq!(
-        s.git("web", &["show", "brigade/web-dev-1:fares.txt"]),
+        s.git("web", &["show", "brigade/web-dev.1:fares.txt"]),
         "half"
     );
     assert!(!s.root.join("web/fares.txt").exists());
@@ -117,12 +117,12 @@ fn an_agent_works_in_its_own_checkout_and_reports_to_main() {
             "start",
             "web-qa",
             "--at",
-            "brigade/web-dev-1",
+            "brigade/web-dev.1",
             "Check it\nDO: cat fares.txt > seen.txt",
         ],
     );
     s.until("the file in the checkout of QA", || {
-        s.file(".brigade/worktrees/web-qa-1/seen.txt") == "half\n"
+        s.file(".brigade/worktrees/web-qa.1/seen.txt") == "half\n"
     });
     let log = s.ok("user", &["log"]);
     assert!(
@@ -198,24 +198,24 @@ fn stop_keeps_work_and_removes_what_nobody_needs() {
     s.until("commit", || s.heard("main").contains("Done"));
     s.ok(
         "main",
-        &["start", "web-qa", "--at", "brigade/web-dev-1", "Check it"],
+        &["start", "web-qa", "--at", "brigade/web-dev.1", "Check it"],
     );
-    assert_eq!(checkouts(), ["web-dev-1", "web-qa-1"]);
+    assert_eq!(checkouts(), ["web-dev.1", "web-qa.1"]);
     let said = s.ok("main", &["stop", "web-dev"]);
-    assert!(said.contains("brigade/web-dev-1 stays"), "{said}");
+    assert!(said.contains("brigade/web-dev.1 stays"), "{said}");
     s.ok("main", &["stop", "web-qa"]);
     assert_eq!(checkouts(), [""; 0]);
-    assert_eq!(s.branches("web"), ["brigade/web-dev-1", "main"]);
+    assert_eq!(s.branches("web"), ["brigade/web-dev.1", "main"]);
     // The next work starts after the merge, and a merged branch goes.
-    s.git("web", &["merge", "-q", "--ff-only", "brigade/web-dev-1"]);
+    s.git("web", &["merge", "-q", "--ff-only", "brigade/web-dev.1"]);
     s.ok(
         "main",
         &["start", "web-dev", "Next\nDO: echo new > draft.txt"],
     );
-    assert_eq!(s.branches("web"), ["brigade/web-dev-2", "main"]);
+    assert_eq!(s.branches("web"), ["brigade/web-dev.2", "main"]);
     s.until("draft", || {
         s.root
-            .join(".brigade/worktrees/web-dev-2/draft.txt")
+            .join(".brigade/worktrees/web-dev.2/draft.txt")
             .exists()
     });
     // A branch that is merged after its agent stopped goes with the team.
@@ -224,11 +224,11 @@ fn stop_keeps_work_and_removes_what_nobody_needs() {
         s.heard("main").matches("Done").count() == 2
     });
     s.ok("main", &["stop", "ios-dev"]);
-    s.git("ios", &["merge", "-q", "--ff-only", "brigade/ios-dev-1"]);
+    s.git("ios", &["merge", "-q", "--ff-only", "brigade/ios-dev.1"]);
     let said = s.ok("user", &["stop", "--all"]);
     assert_eq!(s.branches("ios"), ["main"]);
     assert!(said.contains("files without a commit"), "{said}");
-    assert_eq!(s.file(".brigade/worktrees/web-dev-2/draft.txt"), "new\n");
+    assert_eq!(s.file(".brigade/worktrees/web-dev.2/draft.txt"), "new\n");
     assert!(s.state("main").starts_with("not open"));
 }
 
@@ -244,7 +244,7 @@ fn continue_opens_the_same_conversation_and_checkout() {
     let work = "- Half must be 50\nDO: cat fares.txt > seen.txt";
     s.ok("main", &["start", "web-dev", "--continue", work]);
     s.until("the earlier file", || {
-        s.file(".brigade/worktrees/web-dev-1/seen.txt") == "half\n"
+        s.file(".brigade/worktrees/web-dev.1/seen.txt") == "half\n"
     });
     let conversations = s.file(".brigade/run/web-dev/conversations");
     let ids: Vec<_> = conversations.lines().collect();
@@ -264,8 +264,65 @@ fn an_agent_for_a_part_of_a_repository_starts_in_that_part_of_its_checkout() {
     s.set("web-dev", "folder: \"web\"", "folder: web/api");
     s.ok("main", &["start", "web-dev", "Look\nDO: ls > seen.txt"]);
     s.until("the file", || {
-        s.file(".brigade/worktrees/web-dev-1/api/seen.txt")
+        s.file(".brigade/worktrees/web-dev.1/api/seen.txt")
             .contains("main.js")
+    });
+}
+
+#[test]
+fn two_copies_of_one_agent_work_at_the_same_time() {
+    let s = team();
+    s.ok("main", &["start", "web-dev", "Wait"]);
+    let hint = s.refused("main", &["start", "web-dev", "More"]);
+    assert!(hint.contains("start a copy such as web-dev-2"), "{hint}");
+    let said = s.ok("main", &["start", "web-dev-2", BUILD]);
+    assert!(said.contains("branch brigade/web-dev-2.1"), "{said}");
+    s.until("report", || {
+        s.heard("main").contains("Message from web-dev-2:\nDone")
+    });
+    let rules = s.file(".brigade/run/web-dev-2/brigade.instructions.md");
+    assert!(rules.contains("You are `web-dev-2`") && rules.contains("Commit your work"));
+    assert!(!s.state("web-dev-2").starts_with("not open"));
+    // A closed copy leaves the list, and its work stays.
+    s.ok("main", &["stop", "web-dev-2"]);
+    assert!(!s.ok("user", &["list"]).contains("web-dev-2: "));
+    assert!(s.branches("web").contains(&"brigade/web-dev-2.1".into()));
+    s.git("web", &["merge", "-q", "--ff-only", "brigade/web-dev-2.1"]);
+    s.ok("user", &["stop", "--all"]);
+    assert_eq!(s.branches("web"), ["main"]);
+    assert!(s
+        .refused("main", &["start", "main-2", "x"])
+        .contains("no agent"));
+}
+
+#[test]
+fn the_list_shows_the_open_tickets() {
+    let s = team();
+    let folder = s.root.join(".brigade/tickets");
+    fs::create_dir(&folder).unwrap();
+    let ticket = |name: &str, state: &str, title: &str| {
+        let text = format!(
+            "---\ntitle: {title}\nstate: {state}\nagent: web-dev-2\n---\nAs the user said.\n"
+        );
+        fs::write(folder.join(name), text).unwrap();
+    };
+    ticket("001-year.md", "done", "Show the year");
+    ticket("002-balance.md", "building", "Fix: the balance of May");
+    let list = s.ok("main", &["list"]);
+    assert!(
+        list.contains("open tickets:\n  002 building, web-dev-2: Fix: the balance of May"),
+        "{list}"
+    );
+    assert!(!list.contains("Show the year"), "{list}");
+    s.person_opens_the_team();
+    s.until("tickets on the screen", || {
+        s.person_sees("002 building, web-dev-2") && s.person_sees("Fix: the balance of May")
+    });
+    for n in 3..40 {
+        ticket(&format!("{n:03}-more.md"), "new", "One more");
+    }
+    s.until("a short list", || {
+        s.person_sees("more") && s.person_sees("click below")
     });
 }
 

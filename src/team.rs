@@ -164,15 +164,30 @@ impl Team {
         fs::write(team.dir.join("TEAM.md"), include_str!("templates/TEAM.md"))?;
         Ok((team, names))
     }
+    /// The file of an agent. A copy such as `dev-2` uses the file of `dev`.
+    fn file(&self, name: &str) -> Option<PathBuf> {
+        let path = |n: &str| self.dir.join("agents").join(format!("{n}.md"));
+        let copy = || {
+            let (of, number) = name.rsplit_once('-')?;
+            number.parse::<u32>().ok().filter(|_| of != MAIN)?;
+            Some(path(of))
+        };
+        let own = Some(path(name)).filter(|p| p.is_file());
+        own.or_else(copy).filter(|p| is_name(name) && p.is_file())
+    }
+    pub fn is_copy(&self, name: &str) -> bool {
+        !self.dir.join("agents").join(format!("{name}.md")).is_file()
+    }
     pub fn agent(&self, name: &str) -> Result<Agent> {
-        let file = self.dir.join("agents").join(format!("{name}.md"));
-        if !is_name(name) || !file.is_file() {
+        let Some(file) = self.file(name) else {
             bail!(
                 "no agent {name:?}; the agents are {}. To add one, write .brigade/agents/<name>.md",
                 self.names()?.join(", ")
             );
-        }
-        Agent::parse(name, &fs::read_to_string(&file)?).with_context(|| format!("agents/{name}.md"))
+        };
+        let text = fs::read_to_string(&file)?;
+        let short = file.file_name().unwrap_or_default().to_string_lossy();
+        Agent::parse(name, &text).with_context(|| format!("agents/{short}"))
     }
     fn names(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
@@ -182,10 +197,17 @@ impl Team {
                 names.extend(file.file_stem().map(|n| n.to_string_lossy().into_owned()));
             }
         }
+        // Copies have no file of their own. They exist after their first start.
+        for item in fs::read_dir(self.dir.join("run")).into_iter().flatten() {
+            let name = item?.file_name().to_string_lossy().into_owned();
+            if !names.contains(&name) && self.file(&name).is_some() {
+                names.push(name);
+            }
+        }
         names.sort_by_key(|n| (n != MAIN, n.clone()));
         Ok(names)
     }
-    /// The main agent comes first.
+    /// All agents and copies. The main agent comes first.
     pub fn agents(&self) -> Result<Vec<Agent>> {
         let agent = |name: &String| {
             // A mistake in one file must not stop the others.

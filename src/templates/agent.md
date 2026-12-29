@@ -7,7 +7,7 @@ Brigade runs a team of coding agents. Each agent has its own terminal in tmux. T
 Commands for your shell:
 
 - `brigade list`: each agent, what it does, and its work now.
-- `brigade start <agent> "<work>"`: open a terminal for an agent and give it work. Options: `--model <name>` (`copilot help config` lists names); `--at <branch or commit>` to start its checkout there, for example to check the branch of another agent; `--continue` to open its last conversation and checkout again.
+- `brigade start <agent> "<work>"`: open a terminal for an agent and give it work. Options: `--model <name>` (`copilot help config` lists names); `--at <branch or commit>` to start its checkout there, for example to check the branch of another agent; `--continue` to open its last conversation and checkout again. For two pieces of work at the same time, start a copy: `dev-2` uses the file of `dev`.
 - `brigade send <agent> "<message>"`: send a message to an open agent, or to `user` for a notification on the user's screen.
 - `brigade read <agent>`: the end of its screen.
 - `brigade stop <agent>`: close its terminal. Its commits stay.

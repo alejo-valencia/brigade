@@ -68,7 +68,8 @@ impl Checkout {
         // Do not use a number again, also if its branch is merged and gone.
         let mut number = started.count() + 1;
         loop {
-            let name = format!("{agent}-{number}");
+            // The dot makes the second work of `dev` different from its copy `dev-2`.
+            let name = format!("{agent}.{number}");
             let (branch, path) = (
                 format!("brigade/{name}"),
                 team.dir.join("worktrees").join(&name),
@@ -170,7 +171,7 @@ impl Team {
         for pane in session.panes()?.iter().filter(|p| p.agent == name) {
             ensure!(
                 pane.failed,
-                "{name} is open already; send it a message, or stop it first"
+                "{name} is open already; send it a message, stop it, or start a copy such as {name}-2"
             );
             tmux(&["kill-pane", "-t", &pane.id])?;
         }
@@ -381,7 +382,11 @@ impl Team {
         let session = Session::find(self)?;
         let panes = session.map_or(Ok(Vec::new()), |s| s.panes())?;
         let entries = self.entries();
-        let agents = self.agents()?.into_iter();
+        // A copy is visible only while it is open.
+        let agents = self.agents()?.into_iter().filter(|a| {
+            let open = panes.iter().any(|p| p.agent == a.name);
+            open || !self.is_copy(&a.name)
+        });
         agents
             .map(|agent| {
                 let pane = panes.iter().find(|p| p.agent == agent.name).cloned();

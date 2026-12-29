@@ -11,6 +11,7 @@ Brigade opens terminals and carries messages. The agents make all decisions, and
 | `src/agents.rs` | Start, continue and stop an agent, with its Git worktree and its credits |
 | `src/tmux.rs` | The tmux session, its windows, and the typing into a terminal |
 | `src/mail.rs` | Messages, messages that wait, and notes about silent agents |
+| `src/tickets.rs` | Reads the tickets that agents write |
 | `src/watch.rs` | The list beside the main agent. It also delivers the messages that wait |
 | `src/templates/` | The default rules, and the text that each agent gets |
 
@@ -22,12 +23,13 @@ There is no background service, no database and no network port. tmux keeps the 
 .brigade/
   TEAM.md                      your rules
   agents/<name>.md             your agents
+  tickets/<number>-<name>.md   the tickets that your agents write
   messages.jsonl               the log: one line for each start, message, note and stop
   run/<name>/run.json          the last session: conversation, work, folder and branch
   run/<name>/brigade.instructions.md   the text that Copilot loads for this agent
   run/<name>/usage.json        the credits. Copilot writes them when a session ends
   run/waiting/                 messages that are not in a terminal yet
-  worktrees/<name>-<number>/   the checkouts
+  worktrees/<name>.<number>/   the checkouts
 ```
 
 `brigade init` writes a `.gitignore` file, so that you can commit `TEAM.md` and `agents/` without the other files.
@@ -35,7 +37,7 @@ There is no background service, no database and no network port. tmux keeps the 
 ## What happens when an agent starts
 
 1. Brigade reads the file of the agent. It opens the tmux session if it is not open.
-2. With `worktree: true`, it creates a Git worktree on a new branch `brigade/<name>-<number>`. The worktree starts at the present commit of the repository, or at `--at`.
+2. With `worktree: true`, it creates a Git worktree on a new branch `brigade/<name>.<number>`. The worktree starts at the present commit of the repository, or at `--at`.
 3. It saves the work and a new conversation ID, and writes an entry in the log.
 4. It opens a tmux window. The hidden command `brigade run-agent <name>` writes the instruction file and then becomes the Copilot process:
 
@@ -46,7 +48,7 @@ There is no background service, no database and no network port. tmux keeps the 
 
 5. After about one second, it checks that the program still runs. If not, it shows the error.
 
-`--continue` uses the saved conversation ID and the same checkout again.
+`--continue` uses the saved conversation ID and the same checkout again. A copy such as `dev-2` uses the file of `dev`, but it has its own session, checkout and branch. The dot in `brigade/dev.2` shows that this is the second work of `dev`, and not its copy.
 
 The instruction file contains the text of `src/templates/agent.md`, then `TEAM.md`, then the text of the agent. Copilot loads it through `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` as a part of the system prompt. Thus the rules stay when Copilot shortens a long conversation. The main agent does not get `--no-ask-user`, because you are at its terminal.
 

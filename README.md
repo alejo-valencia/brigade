@@ -45,12 +45,12 @@ The first time, Brigade asks you and then creates the team files. After that, it
  The website change is in progress.                   │   and leads the team
                                                       │
  ❯ Message from web-dev:                              │ 1 web-dev  idle 2m, 14.2 AIC
-   Done: branch brigade/web-dev-1, commit 3f1c2ab.    │   Add child fares and group discounts
-   All 9 tests pass.                                  │   branch brigade/web-dev-1
+   Done: branch brigade/web-dev.1, commit 3f1c2ab.    │   Add child fares and group discounts
+   All 9 tests pass.                                  │   branch brigade/web-dev.1
                                                       │
  web-dev is finished. web-qa checks the change now.   │ 2 web-qa   working 40s, 3.1 AIC
-                                                      │   Check brigade/web-dev-1
-                                                      │   branch brigade/web-qa-1
+                                                      │   Check brigade/web-dev.1
+                                                      │   branch brigade/web-qa.1
 ──────────────────────────────────────────────────────│
 ❯                                                     │ ctrl+b 0-9, or a click below
 ──────────────────────────────────────────────────────│ ctrl+b d: leave, the team continues
@@ -82,7 +82,7 @@ A change applies to each agent that starts after it. You can also ask the main a
 
 ## Describe your agents
 
-To add an agent, add a file. Its name is the name of the agent.
+To add an agent, add a file. Its name is the name of the agent. For two pieces of work at the same time, no second file is necessary: `ios-dev-2` is a copy that uses the file of `ios-dev`.
 
 ```markdown
 ---
@@ -106,6 +106,27 @@ args: [--reasoning-effort, high]
 
 The text below the settings is for this agent only.
 
+## Tickets
+
+If you give your team more than one piece of work, let the main agent write tickets. A ticket is a file in `.brigade/tickets`, for example `014-balance.md`:
+
+```markdown
+---
+title: Fix the balance of May
+state: building
+agent: web-dev-2
+---
+The words of the user, the plan, and the results.
+```
+
+The list beside the main agent shows all tickets that are not `done` or `dropped`. The states are your choice. Brigade does not write these files, so describe your way of working in `TEAM.md`. For example:
+
+```markdown
+- `main` writes a ticket for each request, with the exact words of the user, and tells the user its number.
+- `pm` adds the plan. A developer builds it. `qa` checks it. Each of them changes `state` and `agent`.
+- At most two tickets are in work at the same time.
+```
+
 ## Commands
 
 You and the agents use the same commands.
@@ -114,7 +135,7 @@ You and the agents use the same commands.
 | --- | --- |
 | `brigade` | Opens the team |
 | `brigade init` | Creates the team files, and starts nothing |
-| `brigade list` | Shows each agent, what it does, and its work now |
+| `brigade list` | Shows each agent, what it does, its work now, and the open tickets |
 | `brigade start web-dev "..."` | Opens a window for an agent and gives it work |
 | `brigade send web-dev "..."` | Sends a message. `brigade send user "..."` shows you a notification |
 | `brigade read web-dev` | Shows the screen of an agent |

@@ -67,6 +67,8 @@ impl Stage {
         command
             .env("PATH", format!("{}:{path}", self.path("bin").display()))
             .env("TMUX_TMPDIR", self.path("tmux"))
+            // Older versions of tmux do not tell the programs in it that the terminal has all colors.
+            .env("COLORTERM", "truecolor")
             .env("BRIGADE_PATIENCE", "3")
             .current_dir(&self.root);
         command

@@ -2,6 +2,7 @@
 use crate::team::{Team, MAIN};
 use anyhow::{ensure, Context, Result};
 use std::{
+    fs,
     io::Write,
     path::Path,
     process::{Command, Stdio},
@@ -26,7 +27,7 @@ fn run(args: &[&str], input: &str) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("start tmux; install it with `brew install tmux`")?;
+        .context("start tmux; install it first")?;
     let mut stdin = child.stdin.take().context("write to tmux")?;
     // tmux can end before it reads its input.
     let _ = stdin.write_all(input.as_bytes());
@@ -188,6 +189,30 @@ impl Session {
         ])?;
         let last = list.lines().filter_map(|t| t.parse::<i64>().ok()).max();
         Ok(last.map_or(i64::MAX, |t| now() - t))
+    }
+    /// Show a notification on the computer of each person who looks at the team. Many terminals do
+    /// this for the sequence OSC 9, also through SSH. Returns false if nobody looks at the team.
+    pub fn notify(&self, text: &str) -> Result<bool> {
+        let people = tmux(&["list-clients", "-t", &self.target("")])?;
+        let list = self.panes()?.into_iter().find(|p| p.agent == WATCH);
+        let Some(list) = list.filter(|_| !people.is_empty()) else {
+            return Ok(false);
+        };
+        // tmux sends a text between these marks to the terminal of the person. The list can be in a
+        // window that this person does not see now.
+        tmux(&[
+            "set-option",
+            "-p",
+            "-t",
+            &list.id,
+            "allow-passthrough",
+            "all",
+        ])?;
+        let terminal = tmux(&["display-message", "-p", "-t", &list.id, "#{pane_tty}"])?;
+        let line = |c: char| if c.is_control() { ' ' } else { c };
+        let text: String = text.chars().map(line).collect();
+        fs::write(terminal, format!("\x1bPtmux;\x1b\x1b]9;{text}\x07\x1b\\"))?;
+        Ok(true)
     }
     /// Type a message into a terminal. Returns false if it must wait, because a person types there
     /// or a question is open.

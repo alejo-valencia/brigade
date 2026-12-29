@@ -59,6 +59,8 @@ The instruction file contains the text of `src/templates/agent.md`, then `TEAM.m
 3. If you type there, or if a question is open, the message waits. The list tries again each second.
 4. If there is a draft and you pressed no key in the team for 30 seconds, Brigade sets the draft aside and sends the message. Copilot gives the draft back.
 
+A message for `user` is a notification of macOS. On other systems, Brigade writes the sequence OSC 9 into the terminal of the list, and tmux gives it to the terminal of each person who looks at the team. This also works through SSH. If nobody looks at the team, the sender is told so, and the message stays in the list.
+
 Messages that wait for the same agent go together, so they start only one turn. Brigade removes control characters, because a terminal reads them as keys.
 
 ## What happens when an agent is silent
@@ -81,7 +83,7 @@ Brigade closes the window and reads the credits. `git worktree remove` deletes t
 
 ## What the code expects from Copilot and tmux
 
-These facts are true for Copilot CLI 1.0.123 and tmux 3.8. If a new version of Copilot causes a problem, run the test with the real CLI first.
+These facts are true for Copilot CLI 1.0.129 and tmux 3.4 to 3.8. If a new version of Copilot causes a problem, run the test with the real CLI first.
 
 | Fact | Used for |
 | --- | --- |
@@ -95,6 +97,7 @@ These facts are true for Copilot CLI 1.0.123 and tmux 3.8. If a new version of C
 | A word such as `@file` opens a list, and Enter selects an item | A space after each message closes the list |
 | `COPILOT_MASCOT_BLINK=0` stops the animation in the header | The idle time of an agent |
 | A new folder shows `Do you trust the files in this folder?` | Brigade answers it for the agents that it starts |
+| With `allow-passthrough all`, tmux sends a text between `ESC P tmux;` and `ESC \` to the terminal of the user. This needs tmux 3.4 | Notifications without macOS |
 
 ## Known limits
 

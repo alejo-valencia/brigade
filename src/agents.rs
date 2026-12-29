@@ -377,9 +377,8 @@ impl Team {
         if let Some(text) = prompt {
             copilot.args(["--interactive", &text]);
         }
-        Err(copilot.exec()).context(
-            "start the Copilot CLI; install it with `brew install --cask copilot-cli`, then run `copilot login`",
-        )
+        Err(copilot.exec())
+            .context("start the Copilot CLI; install it first, then run `copilot login`")
     }
     pub fn cards(&self) -> Result<Vec<Card>> {
         let session = Session::find(self)?;

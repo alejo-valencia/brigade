@@ -382,14 +382,33 @@ fn problems_are_visible_and_stay_with_one_agent() {
 #[test]
 fn a_message_for_the_user_is_a_notification() {
     let s = team();
-    s.program(
-        "osascript",
-        "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/shown\"\n",
-    );
-    s.ok("main", &["send", "user", "10 or 15 percent?\" & (quit)"]);
-    let shown = fs::read_to_string(s.path("bin/shown")).unwrap();
-    assert!(
-        shown.ends_with("10 or 15 percent?\" & (quit)\nBrigade: main\n"),
-        "{shown}"
-    );
+    let ask = ["send", "user", "10 or 15 percent?\" & (quit)"];
+    if cfg!(target_os = "macos") {
+        s.program(
+            "osascript",
+            "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/shown\"\n",
+        );
+        s.ok("main", &ask);
+        let shown = fs::read_to_string(s.path("bin/shown")).unwrap();
+        assert!(
+            shown.ends_with("10 or 15 percent?\" & (quit)\nBrigade: main\n"),
+            "{shown}"
+        );
+        return;
+    }
+    assert!(s.ok("main", &ask).contains("not at the terminal"));
+    s.person_opens_the_team();
+    s.until("list", || s.person_sees("click below"));
+    // The person looks at another agent, and this file gets everything that the terminal gets.
+    s.ok("main", &["start", "web-dev", "Build"]);
+    s.person_types(&["C-b", "1"]);
+    s.until("window of web-dev", || !s.person_sees("click below"));
+    let file = s.path("terminal");
+    s.person(&["pipe-pane", "-O", &format!("cat > '{}'", file.display())]);
+    assert!(s.ok("main", &ask).contains("got a notification"));
+    s.until("notification", || {
+        let bytes = fs::read(&file).unwrap_or_default();
+        String::from_utf8_lossy(&bytes)
+            .contains("\x1b]9;Brigade: main: 10 or 15 percent?\" & (quit)\x07")
+    });
 }

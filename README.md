@@ -22,10 +22,10 @@ Brigade is small on purpose. It opens the terminals and carries the messages. Ev
 
 ## Start
 
-You need a Mac with Git, Rust, tmux and the [GitHub Copilot CLI](https://docs.github.com/en/copilot/concepts/agents/about-copilot-cli). Sign in with `copilot login`.
+You need a Mac or a Linux computer with Git, Rust, tmux 3.4 or newer, and the [GitHub Copilot CLI](https://docs.github.com/en/copilot/concepts/agents/about-copilot-cli). Sign in with `copilot login`.
 
 ```sh
-brew install tmux
+brew install tmux       # on Debian and Ubuntu: sudo apt install tmux
 cargo install --locked --git https://github.com/alejo-valencia/brigade
 ```
 
@@ -161,6 +161,16 @@ You and the agents use the same commands.
 
 Brigade does not block anything: no required checks, no limits for files, and no credit limit. The list shows the AI credits (AIC) that each open agent used. Every session uses your Copilot plan.
 
+## Use a team on a server
+
+The team continues after you close your terminal. So a virtual machine or a server is a good place for it: your laptop can sleep, you can also open the team from your phone, and the agents cannot reach the files on your laptop.
+
+```sh
+ssh -t my-server 'cd work && bash -lc brigade'
+```
+
+A message for you then becomes a notification of your own terminal. This works in terminals that know the sequence OSC 9, for example iTerm2, Ghostty and WezTerm.
+
 ## When a team is useful
 
 A team costs more than one agent. We gave the same small feature for a website and an iOS library to both, three times each, with Copilot's automatic model selection. All results passed the same hidden tests:
@@ -176,7 +186,7 @@ Use one agent for small work. Use a team if the work is large, if parts of it ca
 
 ## Good to know
 
-- Supported now: macOS with the GitHub Copilot CLI. Tested with Copilot CLI 1.0.123 and tmux 3.8.
+- Supported now: macOS and Linux with the GitHub Copilot CLI. Tested with Copilot CLI 1.0.129 and tmux 3.4, 3.5a and 3.8.
 - Brigade answers Copilot's question "Do you trust the files in this folder?" for the agents that it starts. You answer it for the main agent.
 - Copilot's command sandbox must be off, which is its default. With the sandbox, agents cannot use Brigade. Then they see `Operation not permitted`.
 - An earlier version enforced tests, QA, scopes and credit limits in code. It is still available as the tag [`strict-version`](https://github.com/alejo-valencia/brigade/tree/strict-version).

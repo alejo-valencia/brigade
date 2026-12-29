@@ -35,14 +35,18 @@ jobs:
       fail-fast: false
       matrix:
         # Apple Silicon runners often wait for a long time, so only releases need them.
-        os: ${{ fromJSON(github.ref_type == 'tag' && '["macos-26-intel","macos-26"]' || '["macos-26-intel"]') }}
+        os: ${{ fromJSON(github.ref_type == 'tag' && '["ubuntu-latest","macos-26-intel","macos-26"]' || '["ubuntu-latest","macos-26-intel"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install tmux
+      - name: Install tmux from Ubuntu
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy tmux && tmux -V
+      - name: Install tmux for macOS
+        if: runner.os == 'macOS'
         # The official build. Homebrew has no ready package for Intel Macs and compiles it very long.
         run: |
           case "$(uname -m)" in
@@ -63,14 +67,22 @@ jobs:
   copilot:
     # The real Copilot CLI with a local model: no account and no credits. New CLI versions can
     # change behavior, so this job informs and does not block.
-    name: Copilot CLI (offline)
-    runs-on: macos-26-intel
+    name: Copilot CLI (${{ matrix.os }}, offline)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install tmux
+      - name: Install tmux from Ubuntu
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy tmux && tmux -V
+      - name: Install tmux for macOS
+        if: runner.os == 'macOS'
         # The official build. Homebrew has no ready package for Intel Macs and compiles it very long.
         run: |
           case "$(uname -m)" in
@@ -82,7 +94,15 @@ jobs:
           mkdir -p "$RUNNER_TEMP/tmux" && tar -xzf tmux.tar.gz -C "$RUNNER_TEMP/tmux" && rm tmux.tar.gz
           dirname "$(find "$RUNNER_TEMP/tmux" -name tmux -type f)" >> "$GITHUB_PATH"
       - name: Install the Copilot CLI
-        run: brew install --cask copilot-cli && copilot --version
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install --cask copilot-cli
+          else
+            curl -fsSL https://gh.io/copilot-install | bash
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          copilot --version
       - name: Run a team of real Copilot sessions
         run: cargo test --locked --test copilot -- --ignored
 

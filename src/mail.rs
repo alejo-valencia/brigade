@@ -64,8 +64,11 @@ impl Team {
         let from = sender();
         if to == USER {
             self.record(Kind::Message, &from, to, text)?;
-            notify(&from, text)?;
-            return Ok("The user got a notification.".into());
+            return Ok(if self.notify(&from, text)? {
+                "The user got a notification.".into()
+            } else {
+                "The user is not at the terminal now. The message stays in the list.".into()
+            });
         }
         self.agent(to)?;
         ensure!(to != from, "this message is for yourself");
@@ -81,6 +84,29 @@ impl Team {
         } else {
             format!("{to} gets it when its input line is free.")
         })
+    }
+    /// Show a notification. Returns false if nobody can see it now.
+    fn notify(&self, from: &str, text: &str) -> Result<bool> {
+        let title = format!("Brigade: {from}");
+        let text: String = text.chars().take(200).collect();
+        if !cfg!(target_os = "macos") {
+            let session = Session::find(self)?;
+            return session.map_or(Ok(false), |s| s.notify(&format!("{title}: {text}")));
+        }
+        // The text is an argument, not a part of the script.
+        let script = [
+            "on run argv",
+            "display notification (item 1 of argv) with title (item 2 of argv)",
+            "end run",
+        ];
+        let args = script.iter().flat_map(|line| ["-e", line]);
+        let mut command = Command::new("osascript");
+        let status = command.args(args).args([&text, &title]).status();
+        ensure!(
+            status.context("show a notification")?.success(),
+            "the notification failed"
+        );
+        Ok(true)
     }
     fn queue(&self, to: &str, text: &str) -> Result<()> {
         let folder = self.dir.join("run/waiting");
@@ -146,23 +172,6 @@ pub fn owed<'a>(entries: &'a [Entry], agent: &str) -> Option<&'a Entry> {
     let last = entries.iter().rev().find(about)?;
     let asks = matches!(last.kind, Kind::Work | Kind::Message);
     (last.to == agent && asks).then_some(last)
-}
-fn notify(from: &str, text: &str) -> Result<()> {
-    // The text is an argument, not a part of the script.
-    let script = [
-        "on run argv",
-        "display notification (item 1 of argv) with title (item 2 of argv)",
-        "end run",
-    ];
-    let text: String = text.chars().take(200).collect();
-    let args = script.iter().flat_map(|line| ["-e", line]);
-    let mut command = Command::new("osascript");
-    command
-        .args(args)
-        .args([&text, &format!("Brigade: {from}")]);
-    let status = command.status().context("show a notification")?;
-    ensure!(status.success(), "the notification failed");
-    Ok(())
 }
 
 #[cfg(test)]

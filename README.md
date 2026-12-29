@@ -134,6 +134,17 @@ You and the agents use the same commands.
 
 Brigade does not block anything: no required checks, no limits for files, and no credit limit. The list shows the AI credits (AIC) that each open agent used. Every session uses your Copilot plan.
 
+## When a team is useful
+
+A team costs more than one agent. We gave the same small feature for a website and an iOS library to both, three times each, with Copilot's automatic model selection. All results passed the same hidden tests:
+
+| | AI credits | Time |
+| --- | --- | --- |
+| One normal Copilot session | 8 to 12 | 1 to 2 minutes |
+| A Brigade team with a developer and a QA agent for each repository | 26 to 28 | 3 to 4 minutes |
+
+Use one agent for small work. Use a team if the work is large, if parts of it can run at the same time, if you want another agent to check each change, or if one change has consequences for other repositories.
+
 ## Good to know
 
 - Supported now: macOS with the GitHub Copilot CLI. Tested with Copilot CLI 1.0.123 and tmux 3.8.

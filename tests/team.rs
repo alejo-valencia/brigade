@@ -218,7 +218,15 @@ fn stop_keeps_work_and_removes_what_nobody_needs() {
             .join(".brigade/worktrees/web-dev-2/draft.txt")
             .exists()
     });
+    // A branch that is merged after its agent stopped goes with the team.
+    s.ok("main", &["start", "ios-dev", BUILD]);
+    s.until("iOS commit", || {
+        s.heard("main").matches("Done").count() == 2
+    });
+    s.ok("main", &["stop", "ios-dev"]);
+    s.git("ios", &["merge", "-q", "--ff-only", "brigade/ios-dev-1"]);
     let said = s.ok("user", &["stop", "--all"]);
+    assert_eq!(s.branches("ios"), ["main"]);
     assert!(said.contains("files without a commit"), "{said}");
     assert_eq!(s.file(".brigade/worktrees/web-dev-2/draft.txt"), "new\n");
     assert!(s.state("main").starts_with("not open"));

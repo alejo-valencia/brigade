@@ -268,12 +268,15 @@ impl Team {
     pub fn stop_all(&self) -> Result<String> {
         let mut said = Vec::new();
         for agent in self.agents()?.iter().filter(|a| a.name != MAIN) {
-            let known = self
-                .last_run(&agent.name)
-                .is_some_and(|r| r.checkout.is_some_and(|c| c.path.is_dir()));
             let open = Session::find(self)?.map_or(Ok(None), |s| s.pane(&agent.name))?;
-            if known || open.is_some() {
+            if open.is_some() {
                 said.push(self.stop(&agent.name)?);
+            } else if let Some(c) = self.last_run(&agent.name).and_then(|r| r.checkout) {
+                // Its branch can be merged since it stopped.
+                let rest = c.close()?;
+                if !rest.is_empty() {
+                    said.push(format!("{}: {rest}", agent.name));
+                }
             }
         }
         if let Some(session) = Session::find(self)? {

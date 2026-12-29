@@ -148,7 +148,7 @@ impl Team {
                 fs::write(
                     agents.join(format!("{name}.md")),
                     format!(
-                        "---\ndoes: {does} {place}\nfolder: {folder}\nworktree: true\n---\n{text}"
+                        "---\ndoes: {does} {place}\nfolder: {folder}\nworktree: true\n# model: <name>    Without this line, your Copilot settings decide.\n---\n{text}"
                     ),
                 )?;
                 names.push(name);

@@ -145,6 +145,8 @@ A team costs more than one agent. We gave the same small feature for a website a
 | One normal Copilot session | 8 to 12 | 1 to 2 minutes |
 | A Brigade team with a developer and a QA agent for each repository | 26 to 28 | 3 to 4 minutes |
 
+The cost depends on the models. In three earlier trials, Copilot selected stronger models for some agents, and the team needed 55 to 90 AI credits for the same feature.
+
 Use one agent for small work. Use a team if the work is large, if parts of it can run at the same time, if you want another agent to check each change, or if one change has consequences for other repositories.
 
 ## Good to know

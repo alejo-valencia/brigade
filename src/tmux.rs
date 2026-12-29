@@ -9,8 +9,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-/// Copilot shows this sign at the start of its input line.
-const PROMPT: &str = "❯";
+/// The sign at the start of Copilot's input line, and the start of the line above it. Copilot draws
+/// the second style when it knows the colors of the terminal.
+const PROMPTS: [(&str, &str); 2] = [("❯", "─"), ("┃", "╻")];
 
 pub fn now() -> i64 {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -192,15 +193,13 @@ impl Session {
     /// or a question is open.
     pub fn deliver(&self, terminal: &Pane, text: &str) -> Result<bool> {
         let pane = terminal.id.as_str();
-        let mut line = input_line(pane)?;
-        let draft = line.starts_with(&format!("{PROMPT} "));
-        if draft && self.away()? > 30 {
+        let before = input(pane)?;
+        if before == Input::Draft && self.away()? > 30 {
             // Copilot sets a forgotten draft aside with ctrl+s and gives it back later.
             tmux(&["send-keys", "-t", pane, "C-s"])?;
             sleep(Duration::from_millis(300));
-            line = input_line(pane)?;
         }
-        if line != PROMPT {
+        if input(pane)? != Input::Empty {
             return Ok(false);
         }
         let buffer = format!("brigade-{}", std::process::id());
@@ -214,12 +213,12 @@ impl Session {
             tmux(&["send-keys", "-t", pane, "Enter"])?;
             sleep(Duration::from_millis(400));
             let screen = screen(terminal)?;
-            let typed = input_area(&screen).map(|i| screen[i][PROMPT.len()..].trim());
+            let typed = input_area(&screen).map(|(_, typed)| typed);
             if !typed.is_some_and(|t| !t.is_empty() && text.starts_with(t)) {
                 break;
             }
         }
-        if draft && input_line(pane)? == PROMPT {
+        if before == Input::Draft && input(pane)? == Input::Empty {
             tmux(&["send-keys", "-t", pane, "C-s"])?;
         }
         Ok(true)
@@ -254,32 +253,61 @@ fn launch(team: &Team, create: &[&str], agent: &str, folder: &Path) -> Result<()
     }
     Ok(())
 }
-/// The line with the cursor. Nobody types there if it has only the prompt sign.
-fn input_line(pane: &str) -> Result<String> {
-    let state = tmux(&[
-        "display-message",
-        "-p",
-        "-t",
-        pane,
-        "#{pane_in_mode} #{cursor_y}",
-    ])?;
+#[derive(Debug, PartialEq, Eq)]
+enum Input {
+    Empty,
+    /// Somebody typed a text and did not send it.
+    Draft,
+    /// The cursor is in another place, for example in a question.
+    Closed,
+}
+fn input(pane: &str) -> Result<Input> {
+    let format = "#{pane_in_mode} #{cursor_y}";
+    let state = tmux(&["display-message", "-p", "-t", pane, format])?;
     let Some(("0", y)) = state.split_once(' ') else {
         // A person scrolls back in this terminal.
-        return Ok(String::new());
+        return Ok(Input::Closed);
     };
-    let line = tmux(&["capture-pane", "-p", "-t", pane, "-S", y, "-E", y])?;
-    Ok(line.trim_end().into())
+    let screen = tmux(&["capture-pane", "-p", "-t", pane])?;
+    Ok(input_at(&screen, y.parse()?))
 }
-/// The first line of the input area: a prompt sign below a line across the screen.
-fn input_area(screen: &[String]) -> Option<usize> {
-    let rule = |l: &String| l.chars().all(|c| c == '─');
-    let input = |i: &usize| screen[*i].starts_with(PROMPT) && rule(&screen[i - 1]);
-    (1..screen.len()).rev().find(input)
+fn input_at(screen: &str, y: usize) -> Input {
+    let mut lines = screen.lines().skip(y.saturating_sub(1)).map(str::trim_end);
+    let above = if y == 0 {
+        ""
+    } else {
+        lines.next().unwrap_or_default()
+    };
+    let line = lines.next().unwrap_or_default();
+    let below = lines.next().unwrap_or_default();
+    // A draft can have several lines, and the cursor can be in an empty one.
+    let alone = match line.chars().next() {
+        Some('❯') => below.is_empty() || below.starts_with('─'),
+        Some('┃') => above.starts_with('╻') && below.starts_with('╹'),
+        _ => return Input::Closed,
+    };
+    if alone && line.chars().count() == 1 {
+        Input::Empty
+    } else {
+        Input::Draft
+    }
+}
+/// The first line of the input area, and the text in it.
+fn input_area(screen: &[String]) -> Option<(usize, &str)> {
+    let find = |i: usize| {
+        let mut styles = PROMPTS.iter();
+        styles.find_map(|(sign, above)| {
+            let typed = screen[i].strip_prefix(sign)?;
+            let first = screen[i - 1].starts_with(above);
+            first.then_some((i, typed.trim()))
+        })
+    };
+    (1..screen.len()).rev().find_map(find)
 }
 /// The part of a screen that is worth reading, without frames and the input area.
 pub fn readable(screen: &[String]) -> String {
-    let frame = |c: char| c == ' ' || ('\u{2500}'..='\u{257f}').contains(&c);
-    let end = input_area(screen).map_or(screen.len(), |i| i - 1);
+    let frame = |c: char| c == ' ' || ('\u{2500}'..='\u{259f}').contains(&c);
+    let end = input_area(screen).map_or(screen.len(), |(i, _)| i - 1);
     let lines = screen[..end].iter().map(|l| l.trim_matches(frame));
     lines
         .filter(|l| !l.is_empty())
@@ -310,5 +338,24 @@ mod tests {
         // A question has no input line. All of its text is important.
         let question = lines("╭────╮\n│ Do you agree? │\n│ ❯ 1. Yes │\n╰────╯");
         assert_eq!(readable(&question), "Do you agree?\n❯ 1. Yes");
+        // With a real terminal, Copilot draws colored boxes.
+        let boxes = lines("▄▄▄▄\n Build it\n▀▀▀▀\n Done.\n╻▄▄▄▄\n┃ one\n┃ two\n╹▀▀▀▀\n Allow All");
+        assert_eq!(readable(&boxes), "Build it\nDone.");
+        assert_eq!(input_area(&boxes), Some((5, "one")));
+    }
+
+    #[test]
+    fn a_message_never_goes_into_a_draft() {
+        let plain = |a: &str, b: &str| format!(" Done.\n─────\n❯{a}\n{b}─────\n Allow All");
+        assert_eq!(input_at(&plain("", ""), 2), Input::Empty);
+        assert_eq!(input_at(&plain(" half", ""), 2), Input::Draft);
+        assert_eq!(input_at(&plain("", "  second line\n"), 2), Input::Draft);
+        let colored = |rest: &str| format!(" Done.\n╻▄▄▄▄\n┃{rest}\n╹▀▀▀▀\n Allow All");
+        assert_eq!(input_at(&colored(""), 2), Input::Empty);
+        assert_eq!(input_at(&colored(" half"), 2), Input::Draft);
+        // The cursor is in the empty second line of a draft.
+        assert_eq!(input_at(&colored(" first line\n┃"), 3), Input::Draft);
+        assert_eq!(input_at("╭───╮\n│ ❯ 1. Yes │\n╰───╯", 1), Input::Closed);
+        assert_eq!(input_at("❯", 0), Input::Empty);
     }
 }

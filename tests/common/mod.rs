@@ -23,7 +23,7 @@ impl Stage {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().join("harbor");
         let stage = Self { temp, root };
-        for folder in ["tmux", "bin"] {
+        for folder in ["tmux", "person", "bin"] {
             fs::create_dir(stage.path(folder)).unwrap();
         }
         stage.program("copilot", copilot);
@@ -108,7 +108,6 @@ impl Stage {
         text(&tmux.arg("-u").args(args).output().unwrap())
     }
     pub fn person_opens_the_team(&self) {
-        fs::create_dir_all(self.path("person")).unwrap();
         let inner = format!("TMUX_TMPDIR={}", self.path("tmux").display());
         let program = env!("CARGO_BIN_EXE_brigade");
         let run = ["env", "-u", "TMUX", "-u", "TMUX_PANE", &inner, program];
@@ -156,6 +155,11 @@ impl Stage {
 }
 impl Drop for Stage {
     fn drop(&mut self) {
+        // If this folder does not exist, tmux uses the server of the user, and closes all of its
+        // sessions.
+        for folder in ["tmux", "person"].map(|f| self.path(f)) {
+            assert!(folder.is_dir(), "{} is missing", folder.display());
+        }
         self.tmux(&["kill-server"]);
         self.person(&["kill-server"]);
     }

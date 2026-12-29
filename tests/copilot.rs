@@ -123,6 +123,9 @@ fn a_team_of_real_copilot_sessions_works_together() {
         "DO: brigade start web-dev - < {}",
         s.path("work.txt").display()
     );
+    // From now on, tmux tells the colors of the terminal. So the next sessions draw a colored box
+    // around their input line, as they do when a person looks at the team.
+    s.tmux(&["set-option", "-g", "window-style", "fg=#d0d7de,bg=#0d1117"]);
     s.person_types(&["-l", &order]);
     thread::sleep(std::time::Duration::from_millis(500));
     s.person_types(&["Enter"]);
@@ -147,6 +150,8 @@ fn a_team_of_real_copilot_sessions_works_together() {
     s.until("message in a busy session", || {
         conversation("web-dev", "Children pay half.").is_some()
     });
+    let screen = s.tmux(&["capture-pane", "-p", "-t", &s.pane("web-dev")]);
+    assert!(screen.contains("\n┃"), "no colored box in {screen}");
     s.until("report", || {
         conversation("main", "Done, tests pass").is_some()
     });

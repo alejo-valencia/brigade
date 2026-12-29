@@ -55,7 +55,7 @@ The instruction file contains the text of `src/templates/agent.md`, then `TEAM.m
 ## What happens to a message
 
 1. `brigade send` writes the message to the log and to `run/waiting/`.
-2. It reads the line with the cursor in the terminal of the receiver. If that line has only the prompt sign, it pastes the text and presses Enter. A busy agent reads the message during its present turn. An idle agent starts a new turn.
+2. It reads the line with the cursor in the terminal of the receiver. If the input area is empty, it pastes the text and presses Enter. A busy agent reads the message during its present turn. An idle agent starts a new turn.
 3. If you type there, or if a question is open, the message waits. The list tries again each second.
 4. If there is a draft and you pressed no key in the team for 30 seconds, Brigade sets the draft aside and sends the message. Copilot gives the draft back.
 
@@ -85,7 +85,7 @@ These facts are true for Copilot CLI 1.0.123 and tmux 3.8. If a new version of C
 
 | Fact | Used for |
 | --- | --- |
-| The input line starts with `❯` and is below a line of `─` | Typing messages, and reading a screen without the input area |
+| The input line starts with `❯` and is below a line of `─`. If Copilot knows the colors of the terminal, the line starts with `┃` and is in a colored box | Typing messages, and reading a screen without the input area |
 | Enter during a turn adds the message to that turn | Messages for busy agents |
 | Files named `*.instructions.md` with `applyTo: "**"` in `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` become a part of the system prompt | The rules |
 | `--session-id` starts a conversation or continues it | `--continue` |

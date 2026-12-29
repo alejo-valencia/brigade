@@ -65,7 +65,7 @@ An agent owes an answer if the last log entry about it is work or a message *for
 
 ## What happens when an agent stops
 
-Brigade closes the window and reads the credits. `git worktree remove` deletes the checkout only if all files are committed. The branch goes only if it is merged or has no commits of its own. In all other cases, the work stays and `brigade stop` tells you where it is.
+Brigade closes the window and reads the credits. `git worktree remove` deletes the checkout only if it has no changed or new files. Git does not count ignored files, so they go with the checkout. The branch goes only if it is merged or has no commits of its own. In all other cases, the work stays and `brigade stop` tells you where it is.
 
 ## Decisions
 

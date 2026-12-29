@@ -131,7 +131,7 @@ You and the agents use the same commands.
 
 - **It types messages into the terminal of an agent.** A busy agent reads a message during its work. If you type there, the message waits until your input line is free.
 - **It tells the team about silence.** If an agent stops and sends no message, the agent that gave it the work gets a note after 20 seconds, with the end of its screen.
-- **It keeps the work.** When an agent stops, its commits stay on its branch. Brigade removes a checkout only if it has no uncommitted files, and a branch only if it is merged or has no commits of its own.
+- **It keeps the work.** When an agent stops, its commits stay on its branch. Brigade removes a checkout only if it has no uncommitted files, and a branch only if it is merged or has no commits of its own. Files that Git ignores, such as `.env`, go with the checkout.
 - **It gives each agent the rules as a part of its session.** They stay there when a long conversation is shortened.
 
 Brigade does not block anything: no required checks, no limits for files, and no credit limit. The list shows the AI credits (AIC) that each open agent used. Every session uses your Copilot plan.

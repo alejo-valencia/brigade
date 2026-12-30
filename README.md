@@ -37,26 +37,22 @@ Go to the folder that contains your repositories, or to one repository. Then run
 brigade
 ```
 
-The first time, Brigade asks you and then creates the team files. After that, it opens tmux with the main agent and the list of agents:
+The first time, Brigade asks you and then creates the team files. After that, it opens tmux with the main agent, and beside it the list of all agents and tickets:
 
-```text
- ❯ Add discounts to the website.                      │ 0 main     open, 9.8 AIC
-                                                      │   Talks with the user, plans the work
- The website change is in progress.                   │   and leads the team
-                                                      │
- ❯ Message from web-dev:                              │ 1 web-dev  idle 2m, 14.2 AIC
-   Done: branch brigade/web-dev.1, commit 3f1c2ab.    │   Add child fares and group discounts
-   All 9 tests pass.                                  │   branch brigade/web-dev.1
-                                                      │
- web-dev is finished. web-qa checks the change now.   │ 2 web-qa   working 40s, 3.1 AIC
-                                                      │   Check brigade/web-dev.1
-                                                      │   branch brigade/web-qa.1
-──────────────────────────────────────────────────────│
-❯                                                     │ ctrl+b 0-9, or a click below
-──────────────────────────────────────────────────────│ ctrl+b d: leave, the team continues
-```
+<p align="center">
+  <img src="docs/assets/screen.png" width="900" alt="Brigade in a terminal. A strip at the top shows the brand, the team and one tab for each agent. The main agent is on the left. The list on the right shows the agents with their work and credits, four tickets with colored states, and the last messages.">
+</p>
 
-Write your goal to the main agent. To open an agent, click its name in the bottom line, or press <kbd>ctrl</kbd>+<kbd>b</kbd> and then its number. Press <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>d</kbd> to leave. The team continues, and `brigade` brings you back.
+Write your goal to the main agent. The list always shows the full team, and you do not need to scroll: in a small window, it shows less text.
+
+| To | Do this |
+| --- | --- |
+| Open an agent | Click it in the list or in the strip at the top, or press <kbd>ctrl</kbd>+<kbd>b</kbd> and then its number |
+| Read a ticket | Click it. <kbd>esc</kbd> closes it |
+| Use the list with the keyboard | <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>→</kbd>. The arrows select, <kbd>enter</kbd> opens, <kbd>esc</kbd> goes back to the main agent |
+| Leave | <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>d</kbd>. The team continues, and `brigade` brings you back |
+
+A green point in the strip shows an agent that works. A yellow note says how many tickets wait for you, in each window. On a narrow terminal, for example a phone, the list has its own tab with the name `team`.
 
 ## Write your rules
 
@@ -121,7 +117,7 @@ agent: web-dev-2
 The words of the user, the plan, and the results.
 ```
 
-The list beside the main agent shows all tickets that are not `done` or `dropped`. The states are your choice. Brigade does not write these files, so describe your way of working in `TEAM.md`. For example:
+The list beside the main agent shows all tickets that are not `done` or `dropped`. The states are your choice. A state with `you` or `wait`, for example `waiting for you`, is yellow and at the top. Words such as `building`, `checking` and `publishing` have their own colors. Brigade does not write these files, so describe your way of working in `TEAM.md`. For example:
 
 ```markdown
 - `main` writes a ticket for each request, with the exact words of the user, and tells the user its number.

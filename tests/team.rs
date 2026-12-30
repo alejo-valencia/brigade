@@ -147,9 +147,15 @@ fn a_person_opens_the_team_and_messages_wait_while_the_person_types() {
     assert!(s.person_sees("without a question"));
     s.person_types(&["Enter"]);
     s.until("team", || {
-        s.person_sees("ctrl+b 0-9, or a click below") && s.person_sees("❯")
+        s.person_sees("ctrl+b → use keys") && s.person_sees("❯")
     });
-    assert!(s.person_sees("ios-qa   not open"));
+    // The strip shows the brand, the team and the windows. The list shows all agents.
+    s.until("strip", || {
+        s.person_sees("⬢ Brigade") && s.person_sees("harbor") && s.person_sees("0 main")
+    });
+    s.until("agents", || {
+        s.person_sees("ios-qa   Checks code changes in ios")
+    });
     s.person_types(&["-l", "half a sentence"]);
     s.until("draft", || s.person_sees("❯ half a sentence"));
     let said = s.ok("web-dev", &["send", "main", "The contract changed"]);
@@ -336,14 +342,129 @@ fn the_list_shows_the_open_tickets() {
     assert!(!list.contains("Show the year"), "{list}");
     s.person_opens_the_team();
     s.until("tickets on the screen", || {
-        s.person_sees("002 building, web-dev-2") && s.person_sees("Fix: the balance of May")
+        s.person_sees("002 Fix: the balance of May") && s.person_sees("building   web-dev-2")
     });
-    for n in 3..40 {
+    let list = s.pane(":list");
+    let width = ["display-message", "-p", "-t", &list, "#{pane_width}"];
+    s.until("the final width", || s.tmux(&width) == "50");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // Everything fits, so the wheel moves nothing.
+    let screen = || s.tmux(&["capture-pane", "-p", "-t", &list]);
+    let before = screen();
+    let wheel = |code: u8| s.person_uses_the_mouse(&format!("{code};140;9M"));
+    wheel(64);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mode = ["display-message", "-p", "-t", &list, "#{pane_in_mode}"];
+    assert_eq!((s.tmux(&mode).as_str(), screen()), ("0", before));
+    // A click opens the text of a ticket, and the next key belongs to the main agent.
+    s.person_clicks("Fix: the balance");
+    s.until("page", || {
+        s.person_sees("Ticket 002") && s.person_sees("As the user said.")
+    });
+    s.person_types(&["Escape"]);
+    s.until("end of the page", || !s.person_sees("As the user said."));
+    s.person_types(&["-l", "half a sentence"]);
+    s.until("draft", || s.person_sees("❯ half a sentence"));
+    // Even one line for each ticket is too much now.
+    for n in 3..60 {
         ticket(&format!("{n:03}-more.md"), "new", "One more");
     }
-    s.until("a short list", || {
-        s.person_sees("more") && s.person_sees("click below")
+    s.until("hint", || {
+        s.person_sees("▼") && s.person_sees("scroll: wheel") && !s.person_sees("059 One")
     });
+    for _ in 0..12 {
+        wheel(65);
+    }
+    s.until("end of the list", || {
+        s.person_sees("▲") && s.person_sees("059 One more")
+    });
+}
+
+#[test]
+fn a_person_uses_the_list_with_the_mouse_and_the_keys() {
+    let s = team();
+    s.person_opens_the_team();
+    s.until("list", || s.person_sees("click open"));
+    s.ok("main", &["start", "web-dev", "Build the fares"]);
+    s.until("agent", || {
+        s.person_sees("Build the fares") && s.person_sees("1 web-dev")
+    });
+    let window = || {
+        s.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            "brigade-harbor",
+            "#{window_name}",
+        ])
+    };
+    s.person_clicks("Build the fares");
+    s.until("window of web-dev", || window() == "web-dev");
+    // The strip is in each window, and its tabs are open to a click.
+    s.person_clicks("0 main");
+    s.until("window of main", || window() == "main");
+    s.person_clicks("ios-qa");
+    s.until("answer", || {
+        s.person_sees("ios-qa is not open. main opens it.")
+    });
+    // tmux reads an arrow immediately after `ctrl+b →` as a second command.
+    s.person_types(&["C-b", "Right"]);
+    s.until("keys", || s.person_sees("↑ ↓ select"));
+    s.person_types(&["PageUp", "Down", "Enter"]);
+    s.until("window of web-dev again", || window() == "web-dev");
+}
+
+#[test]
+fn a_narrow_terminal_shows_the_list_in_its_own_window() {
+    let s = team();
+    s.person_opens_the_team();
+    let places = || {
+        let format = "#{window_name}/#{@agent}";
+        s.tmux(&["list-panes", "-s", "-t", "brigade-harbor", "-F", format])
+    };
+    s.until("list", || s.person_sees("ctrl+b → use keys"));
+    let resize = |x: &str| s.person(&["resize-window", "-x", x, "-y", "40"]);
+    resize("50");
+    s.until("two windows", || places() == "main/main\nteam/:list");
+    // The main agent ends, and the next command opens it again.
+    s.ok("main", &["start", "web-dev", "Wait"]);
+    s.tmux(&["kill-pane", "-t", &s.pane("main")]);
+    s.ok("web-dev", &["start", "ios-dev", "Wait"]);
+    s.until("main again", || {
+        let places = places();
+        places.contains("main/main") && places.contains("team/:list")
+    });
+    s.ok("main", &["stop", "web-dev"]);
+    s.ok("main", &["stop", "ios-dev"]);
+    resize("150");
+    s.until("one window", || places() == "main/main\nmain/:list");
+    s.until("a useful width", || {
+        let format = "#{@agent} #{pane_width}";
+        let list = s.tmux(&["list-panes", "-s", "-t", "brigade-harbor", "-F", format]);
+        list.contains(":list 50")
+    });
+}
+
+#[test]
+fn a_new_brigade_replaces_only_the_list_of_an_open_team() {
+    let s = team();
+    s.ok("main", &["start", "web-dev", "Wait"]);
+    let programs = || {
+        let list = s.tmux(&["list-panes", "-a", "-F", "#{@agent} #{pane_pid}"]);
+        let mut list: Vec<_> = list.lines().map(str::to_owned).collect();
+        list.sort();
+        list
+    };
+    let before = programs();
+    s.tmux(&["set-option", "-p", "-t", &s.pane(":list"), "@build", "old"]);
+    s.ok("main", &["start", "ios-dev", "Wait"]);
+    let mut after = programs();
+    after.retain(|p| !p.starts_with("ios-dev"));
+    assert_ne!(before[0], after[0], "the list is the same program");
+    assert_eq!(before[1..], after[1..]);
+    s.ok("main", &["stop", "ios-dev"]);
+    s.ok("main", &["start", "ios-dev", "Wait"]);
+    assert!(programs().contains(&after[0]), "the list started again");
 }
 
 #[test]
@@ -398,11 +519,11 @@ fn a_message_for_the_user_is_a_notification() {
     }
     assert!(s.ok("main", &ask).contains("not at the terminal"));
     s.person_opens_the_team();
-    s.until("list", || s.person_sees("click below"));
+    s.until("list", || s.person_sees("click open"));
     // The person looks at another agent, and this file gets everything that the terminal gets.
     s.ok("main", &["start", "web-dev", "Build"]);
     s.person_types(&["C-b", "1"]);
-    s.until("window of web-dev", || !s.person_sees("click below"));
+    s.until("window of web-dev", || !s.person_sees("click open"));
     let file = s.path("terminal");
     s.person(&["pipe-pane", "-O", &format!("cat > '{}'", file.display())]);
     assert!(s.ok("main", &ask).contains("got a notification"));

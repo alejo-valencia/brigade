@@ -54,6 +54,15 @@ pub struct Pane {
     pub quiet: i64,
     /// Its program ended with an error. The screen shows why.
     pub failed: bool,
+    /// The installation of Brigade that opened it.
+    build: String,
+}
+/// A terminal that shows the team.
+pub struct Client {
+    pub name: String,
+    pub width: usize,
+    pub height: usize,
+    active: i64,
 }
 /// The tmux session of one team.
 pub struct Session {
@@ -70,11 +79,12 @@ impl Session {
         }))
     }
     pub fn panes(&self) -> Result<Vec<Pane>> {
-        let format = "#{pane_id}\t#{@agent}\t#{window_index}\t#{window_activity}\t#{pane_dead}";
+        let format =
+            "#{pane_id}\t#{@agent}\t#{window_index}\t#{window_activity}\t#{pane_dead}\t#{@build}";
         let list = tmux(&["list-panes", "-s", "-t", &self.target(""), "-F", format])?;
         let panes = list.lines().filter_map(|line| {
             let f: Vec<_> = line.split('\t').collect();
-            let [id, agent, window, active, dead] = f[..] else {
+            let [id, agent, window, active, dead, build] = f[..] else {
                 return None;
             };
             Some(Pane {
@@ -83,6 +93,7 @@ impl Session {
                 window: window.into(),
                 quiet: now() - active.parse::<i64>().ok()?,
                 failed: dead == "1",
+                build: build.into(),
             })
         });
         Ok(panes.filter(|p| !p.agent.is_empty()).collect())
@@ -91,7 +102,7 @@ impl Session {
         let mut panes = self.panes()?.into_iter();
         Ok(panes.find(|p| p.agent == agent && !p.failed))
     }
-    fn target(&self, window: &str) -> String {
+    pub fn target(&self, window: &str) -> String {
         format!("={}:{window}", self.name)
     }
     /// Open the team: the main agent, and the list of agents beside it.
@@ -114,14 +125,22 @@ impl Session {
             (None, Some(list)) => {
                 let args = ["split-window", "-h", "-b", "-t", &list.id];
                 launch(team, &args, MAIN, &team.root)?;
+                // On a narrow terminal, the window of the list has another name.
+                tmux(&["rename-window", "-t", &list.id, MAIN])?;
             }
             (None, None) => {
                 let args = ["new-window", "-n", MAIN, "-t", &session.target("")];
                 launch(team, &args, MAIN, &team.root)?;
                 return Self::open(team);
             }
+            (Some(_), Some(list)) if list.build != build() => {
+                // The list of an older Brigade. A new one does not interrupt the agents.
+                let args = ["respawn-pane", "-k", "-t", &list.id];
+                launch(team, &args, WATCH, &team.root)?;
+            }
             _ => {}
         }
+        session.dress(team)?;
         Ok(session)
     }
     fn create(team: &Team) -> Result<Self> {
@@ -152,13 +171,40 @@ impl Session {
             ["@brigade", &root],
             // Without the mouse, the scroll wheel puts old prompts into the input line of Copilot.
             ["mouse", "on"],
-            // The usual limit of 10 characters cuts the name of the session.
-            ["status-left-length", "40"],
         ];
         for [option, value] in options {
             tmux(&["set-option", "-t", &session.target(""), option, value])?;
         }
         Ok(session)
+    }
+    /// Draw the strip at the top: the brand, the team, and a tab for each window.
+    fn dress(&self, team: &Team) -> Result<()> {
+        let folder = team.root.file_name().unwrap_or_default().to_string_lossy();
+        // These characters have a meaning in a tmux format.
+        let folder = folder.replace(['#', ',', '{', '}'], " ");
+        let strip = STRIP
+            .replace("{team}", &folder)
+            .replace("{prefix}", &prefix()?);
+        let session = self.target("");
+        let main = self.pane(MAIN)?.map(|p| p.id);
+        let mut args = Vec::new();
+        for (option, value) in [
+            ("status", "on"),
+            ("status-position", "top"),
+            ("status-style", "fg=#f3f4f6,bg=#1f2937"),
+            ("status-format[0]", &strip),
+            ("message-style", "fg=#111827,bg=#ea580c"),
+        ] {
+            args.extend(["set-option", "-t", &session, option, value, ";"]);
+        }
+        for option in ["pane-border-style", "pane-active-border-style"] {
+            if let Some(main) = &main {
+                args.extend(["set-option", "-w", "-t", main, option, "fg=#4b5563", ";"]);
+            }
+        }
+        args.pop();
+        tmux(&args)?;
+        Ok(())
     }
     /// Open a window for an agent. The user stays in the window that is open now.
     pub fn add(&self, team: &Team, agent: &str, folder: &Path) -> Result<()> {
@@ -178,24 +224,31 @@ impl Session {
         let error = command.args(["-u", action, "-t", &self.target("")]).exec();
         Err(error).context("open tmux")
     }
+    /// The terminal of the person who pressed a key last.
+    pub fn client(&self) -> Result<Option<Client>> {
+        let format = "#{client_activity}\t#{client_name}\t#{client_width}\t#{client_height}";
+        let list = tmux(&["list-clients", "-t", &self.target(""), "-F", format])?;
+        let clients = list.lines().filter_map(|line| {
+            let f: Vec<_> = line.split('\t').collect();
+            Some(Client {
+                active: f.first()?.parse().ok()?,
+                name: (*f.get(1)?).into(),
+                width: f.get(2)?.parse().ok()?,
+                height: f.get(3)?.parse().ok()?,
+            })
+        });
+        Ok(clients.max_by_key(|c| c.active))
+    }
     /// Seconds since a person last pressed a key.
     fn away(&self) -> Result<i64> {
-        let list = tmux(&[
-            "list-clients",
-            "-t",
-            &self.target(""),
-            "-F",
-            "#{client_activity}",
-        ])?;
-        let last = list.lines().filter_map(|t| t.parse::<i64>().ok()).max();
-        Ok(last.map_or(i64::MAX, |t| now() - t))
+        Ok(self.client()?.map_or(i64::MAX, |c| now() - c.active))
     }
     /// Show a notification on the computer of each person who looks at the team. Many terminals do
     /// this for the sequence OSC 9, also through SSH. Returns false if nobody looks at the team.
     pub fn notify(&self, text: &str) -> Result<bool> {
-        let people = tmux(&["list-clients", "-t", &self.target("")])?;
+        let person = self.client()?;
         let list = self.panes()?.into_iter().find(|p| p.agent == WATCH);
-        let Some(list) = list.filter(|_| !people.is_empty()) else {
+        let Some(list) = list.filter(|_| person.is_some()) else {
             return Ok(false);
         };
         // tmux sends a text between these marks to the terminal of the person. The list can be in a
@@ -252,6 +305,37 @@ impl Session {
 /// The agent name of the pane with the list.
 pub const WATCH: &str = ":list";
 
+/// The strip in the language of tmux. A narrow terminal gets only the sign of the brand. The point
+/// of a tab comes from the option `@state` of its window. Colors must be in lower case here.
+const STRIP: &str = concat!(
+    "#[align=left]#[bg=#ea580c fg=#111827 bold] ⬢ #{?#{e|<:#{client_width},80},,Brigade }",
+    "#[default]#{?#{e|<:#{client_width},80},,#[bold]  {team}  }#[default] ",
+    "#[list=on]#[list=left-marker]< #[list=right-marker] >#[list=on]",
+    "#{W:#[range=window|#{window_index} fg=#9ca3af] #{window_index} ",
+    "#[fg=#f3f4f6]#{window_name}#{?#{==:#{@state},working},#[fg=#3fb950] ●,",
+    "#{?#{==:#{@state},failed},#[fg=#f85149] ●,#{?#{==:#{@state},idle},#[fg=#9ca3af] ○,}}}",
+    " #[norange default],",
+    "#[range=window|#{window_index} list=focus bg=#f3f4f6 fg=#111827 bold] #{window_index} ",
+    "#{window_name}#{?#{==:#{@state},working},#[fg=#1a7f37] ●,",
+    "#{?#{==:#{@state},failed},#[fg=#cf222e] ●,#{?#{==:#{@state},idle},#[fg=#4b5563] ○,}}}",
+    " #[norange list=on default]}#[nolist align=right]",
+    "#{?@waits,#[bg=#e2aa29 fg=#111827] #{@waits} #{?#{e|<:#{client_width},80},,",
+    "#{?#{==:#{@waits},1},ticket,tickets} }#{?#{==:#{@waits},1},waits,wait}",
+    "#{?#{e|<:#{client_width},80},, for you} #[default],}",
+    "#{?#{e|<:#{client_width},100},,#[bold]  {prefix} d#[nobold fg=#9ca3af] leave  }",
+);
+
+/// The keys before a tmux command, for example `ctrl+b`.
+pub fn prefix() -> Result<String> {
+    Ok(tmux(&["show-options", "-gv", "prefix"])?.replace("C-", "ctrl+"))
+}
+/// A value that changes with each installation of Brigade.
+fn build() -> String {
+    let time = std::env::current_exe().and_then(|p| p.metadata()?.modified());
+    let time = time.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    time.unwrap_or_default().as_nanos().to_string()
+}
+
 /// Start `brigade` for one agent with a tmux command that creates a pane.
 fn launch(team: &Team, create: &[&str], agent: &str, folder: &Path) -> Result<()> {
     let program = std::env::current_exe()?;
@@ -272,10 +356,20 @@ fn launch(team: &Team, create: &[&str], agent: &str, folder: &Path) -> Result<()
         WATCH => args.push("watch"),
         name => args.extend(["run-agent", name]),
     }
-    let id = tmux(&args)?;
-    if !id.is_empty() {
-        tmux(&["set-option", "-p", "-t", &id, "@agent", agent])?;
-    }
+    let new = tmux(&args)?;
+    // The pane of `respawn-pane` is known already.
+    let id = create.last().filter(|_| new.is_empty()).copied();
+    let id = id.unwrap_or(&new);
+    let set = ["set-option", "-p", "-t", id];
+    tmux(
+        &[
+            &set[..],
+            &["@agent", agent, ";"],
+            &set,
+            &["@build", &build()],
+        ]
+        .concat(),
+    )?;
     Ok(())
 }
 #[derive(Debug, PartialEq, Eq)]

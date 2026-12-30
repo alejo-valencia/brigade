@@ -9,10 +9,13 @@ Brigade opens terminals and carries messages. The agents make all decisions, and
 | `src/main.rs` | The commands |
 | `src/team.rs` | The team files, `brigade init`, and the instructions for each session |
 | `src/agents.rs` | Start, continue and stop an agent, with its Git worktree and its credits |
-| `src/tmux.rs` | The tmux session, its windows, and the typing into a terminal |
+| `src/tmux.rs` | The tmux session, its windows, the strip at the top, and the typing into a terminal |
 | `src/mail.rs` | Messages, messages that wait, and notes about silent agents |
 | `src/tickets.rs` | Reads the tickets that agents write |
-| `src/watch.rs` | The list beside the main agent. It also delivers the messages that wait |
+| `src/watch.rs` | The program beside the main agent: it shows the list, opens what you select, and delivers the messages that wait |
+| `src/view.rs` | The lines of the list, and what a key or a click does. It knows no tmux, so its tests are fast |
+| `src/page.rs` | A ticket as a page |
+| `src/term.rs` | Colored lines, the keys and the mouse of a terminal |
 | `src/templates/` | The default rules, and the text that each agent gets |
 
 There is no background service, no database and no network port. tmux keeps the terminals open after you leave. tmux also knows which agents are open, so the list is correct after a crash too.
@@ -51,6 +54,18 @@ There is no background service, no database and no network port. tmux keeps the 
 `--continue` uses the saved conversation ID and the same checkout again. A copy such as `dev-2` uses the file of `dev`, but it has its own session, checkout and branch. The dot in `brigade/dev.2` shows that this is the second work of `dev`, and not its copy.
 
 The instruction file contains the text of `src/templates/agent.md`, then `TEAM.md`, then the text of the agent. Copilot loads it through `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` as a part of the system prompt. Thus the rules stay when Copilot shortens a long conversation. The main agent does not get `--no-ask-user`, because you are at its terminal.
+
+## What you see
+
+**The strip at the top** is the status line of tmux with a format of our own (`status-format[0]`). It shows the brand, the team, and a tab for each window. `src/watch.rs` writes the state of an agent into the option `@state` of its window, and the number of tickets that wait for you into `@waits`. It writes only changes, because each one draws the screen again.
+
+**The list** must always show all agents and all open tickets. So it has four forms. The first one has two lines for a title and free lines between the items. The last one has one line for each open agent and each ticket. The list uses the first form that fits. If even the last one is too long, the list scrolls, and its footer says how much is hidden and which keys to use. The last messages fill the space that is still free.
+
+The list draws on the second screen of the terminal, which has no history. Thus the mouse wheel cannot move it by accident. After a click, the main agent gets the keyboard back.
+
+**Under 90 columns**, for example on a phone, there is no space for two panes. Then the list moves to a window of its own with the name `team`, and comes back when the terminal is wide again.
+
+**After an update of Brigade**, the next `brigade` or `brigade start` replaces the list of an open team. The agents are not interrupted.
 
 ## What happens to a message
 
@@ -97,6 +112,7 @@ These facts are true for Copilot CLI 1.0.129 and tmux 3.4 to 3.8. If a new versi
 | A word such as `@file` opens a list, and Enter selects an item | A space after each message closes the list |
 | `COPILOT_MASCOT_BLINK=0` stops the animation in the header | The idle time of an agent |
 | A new folder shows `Do you trust the files in this folder?` | Brigade answers it for the agents that it starts |
+| Copilot shows `ctrl+c interrupt` below its input line while it works | The green point of the main agent |
 | With `allow-passthrough all`, tmux sends a text between `ESC P tmux;` and `ESC \` to the terminal of the user. This needs tmux 3.4 | Notifications without macOS |
 
 ## Known limits
@@ -108,7 +124,7 @@ These facts are true for Copilot CLI 1.0.129 and tmux 3.4 to 3.8. If a new versi
 
 ## Tests
 
-`cargo test` starts a small robot instead of Copilot, in a private tmux server. It covers the start, messages, drafts, silent agents, checkouts, credits and errors.
+`cargo test` starts a small robot instead of Copilot, in a private tmux server. It covers the start, messages, drafts, silent agents, checkouts, credits, errors, and the list with the mouse, the keys and a narrow terminal.
 
 `cargo test --test copilot -- --ignored` starts the real Copilot CLI with a small model on your computer. It needs no account and no credits. It checks the facts in the table above that matter most: the rules in the system prompt, a message to a busy session, a message that ends with a file name, the trust question, and a continued conversation.
 

@@ -1,19 +1,27 @@
-//! The list beside the main agent. It also delivers waiting messages and reports silent agents.
+//! The program beside the main agent. It shows the list, opens what the user selects, delivers
+//! waiting messages and reports silent agents.
 use crate::{
     agents::Card,
-    mail::Kind,
-    team::{Team, MAIN},
-    tmux::{readable, tmux, Session},
+    mail::{Entry, Kind},
+    team::{Team, MAIN, USER},
+    term::{Event, Screen, YELLOW},
+    tickets::Ticket,
+    tmux::{prefix, readable, tmux, Pane, Session},
+    view::{color, Act, Facts, Item, Member, Mood, News, View},
 };
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::{
-    io::{stdout, Write},
-    thread::sleep,
-    time::Duration,
+    collections::HashMap,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
 };
 
 /// Copilot asks this one time for each new folder. The user answered it for the main agent.
 const TRUST: &str = "Do you trust the files in this folder?";
+/// Copilot shows this below its input line while it works.
+const BUSY: &str = "ctrl+c interrupt";
+/// A window with fewer columns has no space for the list beside the main agent.
+const NARROW: usize = 90;
 
 /// Local time as HH:MM.
 pub fn clock(at: i64) -> String {
@@ -21,103 +29,71 @@ pub fn clock(at: i64) -> String {
     unsafe { libc::localtime_r(&at, &mut t) };
     format!("{:02}:{:02}", t.tm_hour, t.tm_min)
 }
-fn cut(text: &str, width: usize) -> String {
-    let text = text.trim();
-    if text.chars().count() <= width {
-        return text.into();
+fn news(e: &Entry) -> News {
+    let name = |name: &str| if name == USER { "you" } else { name }.to_owned();
+    // The path of a ticket is long, and its number says the same.
+    let words = e.text.lines().next().unwrap_or_default().split(' ');
+    let text: Vec<_> = words.filter(|w| !w.contains("/.brigade/")).collect();
+    let closed = if e.kind == Kind::Stop { "closed. " } else { "" };
+    News {
+        time: clock(e.at),
+        way: format!("{} → {}", name(&e.from), name(&e.to)),
+        text: format!("{closed}{}", text.join(" ")),
     }
-    let short: String = text.chars().take(width.saturating_sub(3)).collect();
-    format!("{}...", short.trim_end())
 }
-fn bold(text: &str) -> String {
-    format!("\x1b[1m{text}\x1b[0m")
+fn mood(card: &Card) -> Option<Mood> {
+    let pane = card.pane.as_ref()?;
+    if pane.failed {
+        return Some(Mood::Failed);
+    }
+    if card.agent.name == MAIN {
+        let busy = card.screen.iter().any(|l| l.contains(BUSY));
+        return busy.then_some(Mood::Working);
+    }
+    let busy = pane.quiet < 5;
+    Some(if busy { Mood::Working } else { Mood::Idle })
 }
-fn dim(text: &str) -> String {
-    format!("\x1b[2m{text}\x1b[0m")
-}
-
-/// Break a text into lines at its spaces. The last line shows if there is more.
-fn wrap(text: &str, width: usize, most: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for word in text.split_whitespace() {
-        let full = lines.len() == most;
-        match lines.last_mut() {
-            Some(line) if full || line.chars().count() + word.chars().count() < width => {
-                line.push(' ');
-                line.push_str(word);
-            }
-            _ => lines.push(word.into()),
-        }
-    }
-    lines.iter().map(|l| cut(l, width)).collect()
-}
-
-fn draw(team: &Team, cards: &[Card], prefix: &str, width: usize, height: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let column = cards.iter().map(|c| c.agent.name.len()).max().unwrap_or(0);
-    let small = |text: &str| {
-        let lines = wrap(text, width.saturating_sub(3), 2).into_iter();
-        lines.map(|l| format!("   {}", dim(&l)))
-    };
-    for card in cards {
-        let window = card.pane.as_ref().map_or("", |p| &p.window);
-        let state = [Some(card.state()), card.credits()];
-        let state = state.into_iter().flatten().collect::<Vec<_>>().join(", ");
-        let name = format!("{:<column$}", card.agent.name);
-        let state = cut(&state, width.saturating_sub(column + 5));
-        lines.push(format!("{window:>2} {}  {state}", bold(&name)));
-        for text in card.details() {
-            lines.extend(small(&text));
-        }
-        lines.push(String::new());
-    }
-    let keys = [
-        format!("{prefix} 0-9, or a click below: open an agent"),
-        format!("{prefix} d: leave, the team continues"),
-    ];
-    // Tickets get up to two thirds of the free lines, and messages get the rest.
-    let free = height.saturating_sub(lines.len() + keys.len() + 3);
-    let tickets = team.tickets();
-    let mut shown = Vec::new();
-    for (i, t) in tickets.iter().enumerate() {
-        let mut ticket = vec![cut(&t.head(), width)];
-        ticket.extend(small(&t.title));
-        if shown.len() + ticket.len() > free * 2 / 3 {
-            shown.push(dim(&format!("and {} more", tickets.len() - i)));
-            break;
-        }
-        shown.extend(ticket);
-    }
-    let mut free = free;
-    if !shown.is_empty() {
-        free = free.saturating_sub(shown.len() + 2);
-        lines.push(bold("Tickets"));
-        lines.append(&mut shown);
-        lines.push(String::new());
-    }
-    let mut messages = Vec::new();
-    for e in team.entries().iter().rev() {
-        let action = if e.kind == Kind::Stop {
-            "stopped"
-        } else {
-            "to"
+fn facts(team: &Team, cards: &[Card]) -> Facts {
+    let mut tickets = team.tickets();
+    // What waits for the user comes first.
+    tickets.sort_by_key(|t| color(&t.state) != YELLOW);
+    let member = |card: &Card| {
+        let main = card.agent.name == MAIN;
+        let work = card.run.as_ref().map_or("", |r| r.work.trim());
+        let mut words = work.split(|c: char| !c.is_ascii_alphanumeric());
+        // The work usually names a ticket, and its title says more than the message.
+        let text = match words.find_map(|w| tickets.iter().find(|t| t.number == w)) {
+            Some(t) => format!("{} {}", t.number, t.title),
+            _ if main || work.is_empty() => card.agent.does.clone(),
+            _ => work.lines().next().unwrap_or_default().into(),
         };
-        let head = format!("{} {} {action} {}", clock(e.at), e.from, e.to);
-        let mut message = vec![cut(&head, width)];
-        message.extend(small(e.text.lines().next().unwrap_or_default()));
-        if message.len() > free {
-            break;
+        let mood = mood(card);
+        let state = match mood {
+            Some(mood) if main => Some((mood, "working".into())),
+            Some(mood) => Some((mood, card.state())),
+            None => None,
+        };
+        let credits = card.credits();
+        let credits = credits.and_then(|c| c.split(' ').next()?.parse().ok());
+        Member {
+            name: card.agent.name.clone(),
+            window: card.pane.as_ref().map(|p| p.window.clone()),
+            state,
+            credits,
+            text,
+            waiting: card.waiting,
         }
-        free -= message.len();
-        messages.push(message);
+    };
+    let mut members: Vec<_> = cards.iter().map(member).collect();
+    let window = |m: &Member| m.window.as_ref().and_then(|w| w.parse::<usize>().ok());
+    members.sort_by_key(|m| (m.window.is_none(), window(m)));
+    let entries = team.entries();
+    Facts {
+        news: entries.iter().map(news).collect(),
+        members,
+        tickets,
+        ..Facts::default()
     }
-    if !messages.is_empty() {
-        lines.push(bold("Messages"));
-        lines.extend(messages.into_iter().rev().flatten());
-    }
-    lines.resize(height.saturating_sub(keys.len()), String::new());
-    lines.extend(keys.iter().map(|k| dim(&cut(k, width))));
-    lines
 }
 
 /// Answer the trust question, deliver messages, and report agents that stopped silently.
@@ -142,45 +118,206 @@ fn serve(team: &Team, session: &Session, cards: &[Card], patience: i64) -> Resul
     }
     Ok(())
 }
+/// The point in the tab of each window. Each change draws the screen again, so write only changes.
+fn mark(cards: &[Card], known: &mut HashMap<String, String>) -> Result<()> {
+    for card in cards {
+        let Some(pane) = &card.pane else { continue };
+        let state = match mood(card) {
+            Some(Mood::Working) => "working",
+            Some(Mood::Failed) => "failed",
+            Some(Mood::Idle) => "idle",
+            None => "",
+        };
+        if known.insert(pane.id.clone(), state.into()).as_deref() != Some(state) {
+            tmux(&["set-option", "-w", "-t", &pane.id, "@state", state])?;
+        }
+    }
+    Ok(())
+}
+/// Where the list is, and in how much space.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Place {
+    /// The columns of its window.
+    total: usize,
+    /// The main agent is in the same window.
+    beside: bool,
+    /// The terminal of the person has no space for both, for example a phone.
+    narrow: bool,
+}
+impl Place {
+    /// Give the list a useful width beside the main agent, or a window of its own.
+    fn correct(self, own: &str, session: &Session, main: &str) -> Result<()> {
+        let columns = (self.total / 3).clamp(30, 56).to_string();
+        let window = session.target("");
+        let args: &[&str] = match (self.beside, self.narrow) {
+            (true, true) => &["break-pane", "-d", "-n", "team", "-s", own, "-t", &window],
+            (false, false) => &["join-pane", "-d", "-h", "-l", "40", "-s", own, "-t", main],
+            (true, false) => &["resize-pane", "-t", own, "-x", &columns],
+            (false, true) => return Ok(()),
+        };
+        tmux(args)?;
+        Ok(())
+    }
+}
+/// Open a ticket above the windows of the person who asked for it.
+fn open_ticket(team: &Team, session: &Session, number: &str) -> Result<Child> {
+    let client = session.client()?.context("nobody looks at the team")?;
+    let width = client.width.saturating_sub(4).min(110);
+    let most = client.height.saturating_sub(3);
+    // The frame of the window needs two lines.
+    let height = (team.ticket_height(number, width.saturating_sub(2))? + 2).min(most);
+    let popup = Command::new("tmux")
+        .args(["-u", "display-popup", "-E", "-b", "rounded"])
+        .args(["-c", &client.name, "-w", &width.to_string()])
+        .args(["-h", &height.to_string()])
+        .args(["-S", "fg=#ea580c", "-T", &format!(" Ticket {number} ")])
+        .args(["-e", &format!("BRIGADE_ROOT={}", team.root.display())])
+        .arg(std::env::current_exe()?)
+        .args(["show-ticket", number])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    popup.context("open the ticket")
+}
+
+/// What the loop knows about the team.
+struct Watch<'a> {
+    team: &'a Team,
+    own: String,
+    patience: i64,
+    cards: Vec<Card>,
+    facts: Facts,
+    /// The place at the last look.
+    place: Place,
+    /// The options of the strip that are set already.
+    states: HashMap<String, String>,
+    popups: Vec<Child>,
+}
+impl Watch<'_> {
+    fn main(&self) -> Option<&Pane> {
+        let main = self.cards.iter().find(|c| c.agent.name == MAIN)?;
+        main.pane.as_ref()
+    }
+    /// Look at the team one time, and do the work of the list.
+    fn look(&mut self, view: &mut View) -> Result<()> {
+        self.popups.retain_mut(|p| matches!(p.try_wait(), Ok(None)));
+        let format = "#{window_width} #{window_index} #{pane_active}";
+        let own = tmux(&["display-message", "-p", "-t", &self.own, format])?;
+        let [total, window, active] = own.split(' ').collect::<Vec<_>>()[..] else {
+            bail!("tmux did not tell the place of the list");
+        };
+        view.tick(active == "1");
+        self.cards = self.team.cards()?;
+        let prefix = std::mem::take(&mut self.facts.prefix);
+        self.facts = facts(self.team, &self.cards);
+        self.facts.prefix = prefix;
+        let Some(session) = Session::find(self.team)? else {
+            return Ok(());
+        };
+        if self.cards.iter().all(|c| c.pane.is_none()) {
+            // The user left the main agent, and nobody else works.
+            tmux(&["kill-session", "-t", &format!("={}", session.name)])?;
+        }
+        // A problem with the screen must not stop the messages.
+        let served = serve(self.team, &session, &self.cards, self.patience);
+        served.and(self.arrange(&session, total.parse()?, window))
+    }
+    /// Keep the list in its place and the strip up to date.
+    fn arrange(&mut self, session: &Session, total: usize, window: &str) -> Result<()> {
+        mark(&self.cards, &mut self.states)?;
+        let waiting = |t: &&Ticket| color(&t.state) == YELLOW;
+        let waits = match self.facts.tickets.iter().filter(waiting).count() {
+            0 => String::new(),
+            n => n.to_string(),
+        };
+        if self.states.get("@waits") != Some(&waits) {
+            let target = session.target("");
+            tmux(&["set-option", "-t", &target, "@waits", &waits])?;
+            self.states.insert("@waits".into(), waits);
+        }
+        let Some(main) = self.main() else {
+            return Ok(());
+        };
+        let place = Place {
+            total,
+            beside: main.window == window,
+            narrow: session.client()?.map_or(total, |c| c.width) < NARROW,
+        };
+        if place != self.place {
+            place.correct(&self.own, session, &main.id)?;
+            self.place = place;
+        }
+        Ok(())
+    }
+    fn act(&mut self, act: Act, view: &mut View) -> Result<()> {
+        let session = Session::find(self.team)?.context("the team is not open")?;
+        let main = self.main().map_or(&self.own, |p| &p.id).clone();
+        let (item, mouse) = match act {
+            Act::Open(item) => (Some(item), false),
+            Act::Click(item) => (Some(item), true),
+            Act::Leave => (None, true),
+        };
+        let agent = matches!(item, Some(Item::Agent(_)));
+        if mouse || agent {
+            // The next key belongs to the main agent again.
+            tmux(&["select-pane", "-t", &main])?;
+            view.focused = false;
+        }
+        match item {
+            Some(Item::Ticket(number)) => {
+                self.popups.push(open_ticket(self.team, &session, &number)?);
+            }
+            Some(Item::Agent(name)) => {
+                let card = self.cards.iter().find(|c| c.agent.name == name);
+                match card.and_then(|c| c.pane.as_ref()) {
+                    Some(pane) => {
+                        tmux(&["select-window", "-t", &pane.id])?;
+                    }
+                    None => view.say(format!("{name} is not open. {MAIN} opens it.")),
+                }
+            }
+            None => {
+                tmux(&["select-window", "-t", &main])?;
+            }
+        }
+        Ok(())
+    }
+}
 pub fn watch(team: &Team) -> Result<()> {
     let own = std::env::var("TMUX_PANE").context("this command runs beside the main agent")?;
-    let prefix = tmux(&["show-options", "-gv", "prefix"])?.replace("C-", "ctrl+");
     let patience = std::env::var("BRIGADE_PATIENCE").ok();
-    let patience = patience.and_then(|s| s.parse().ok()).unwrap_or(20);
-    // A person can press ctrl+c here. The list must stay.
-    unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
-    let (mut last, mut window) = (Vec::new(), (0, 0));
+    let mut watch = Watch {
+        team,
+        own,
+        patience: patience.and_then(|s| s.parse().ok()).unwrap_or(20),
+        cards: Vec::new(),
+        facts: Facts {
+            prefix: prefix()?,
+            ..Facts::default()
+        },
+        place: Place::default(),
+        states: HashMap::new(),
+        popups: Vec::new(),
+    };
+    let (mut screen, mut view) = (Screen::open()?, View::default());
+    let mut next = Instant::now();
     loop {
-        let format = "#{window_width} #{window_panes} #{pane_width} #{pane_height}";
-        let size = tmux(&["display-message", "-p", "-t", &own, format])?;
-        let size: Vec<usize> = size.split(' ').filter_map(|n| n.parse().ok()).collect();
-        let [total, panes, width, height] = size[..] else {
-            anyhow::bail!("tmux did not tell the size of the list");
-        };
-        if (total, panes) != window {
-            // Keep a useful width when the terminal of the user or the main agent changes.
-            let columns = (total / 3).clamp(30, 56).to_string();
-            tmux(&["resize-pane", "-t", &own, "-x", &columns])?;
-            window = (total, panes);
-            continue;
+        if Instant::now() >= next {
+            next = Instant::now() + Duration::from_secs(1);
+            let problem = watch.look(&mut view).err();
+            watch.facts.problem = problem.map(|p| format!("{p:#}"));
         }
-        let cards = team.cards()?;
-        let mut lines = draw(team, &cards, &prefix, width, height);
-        if let Some(session) = Session::find(team)? {
-            if cards.iter().all(|c| c.pane.is_none()) {
-                // The user left the main agent, and nobody else works.
-                tmux(&["kill-session", "-t", &format!("={}", session.name)])?;
-            }
-            if let Err(problem) = serve(team, &session, &cards, patience) {
-                let place = lines.len().saturating_sub(4);
-                lines.splice(place.., wrap(&format!("Problem: {problem:#}"), width, 4));
+        let (width, height) = screen.size();
+        screen.show(&view.draw(&watch.facts, width, height))?;
+        let wait = next.saturating_duration_since(Instant::now());
+        for event in screen.events(wait)? {
+            // A key reaches the list only when it has the keyboard.
+            view.focused |= matches!(event, Event::Up | Event::Down | Event::Enter);
+            let act = view.on(event);
+            if let Some(Err(problem)) = act.map(|act| watch.act(act, &mut view)) {
+                view.say(format!("{problem:#}"));
             }
         }
-        if lines != last {
-            print!("\x1b[?25l\x1b[H\x1b[2J{}", lines.join("\r\n"));
-            stdout().flush()?;
-            last = lines;
-        }
-        sleep(Duration::from_secs(1));
     }
 }

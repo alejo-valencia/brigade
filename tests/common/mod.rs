@@ -109,6 +109,28 @@ impl Stage {
         tmux.env("TMUX_TMPDIR", self.path("person"));
         text(&tmux.arg("-u").args(args).output().unwrap())
     }
+    /// Click on a text on the screen of the person.
+    pub fn person_clicks(&self, text: &str) {
+        // tmux reads two clicks in 300 ms as a double click, also at different places.
+        sleep(Duration::from_millis(400));
+        let screen = self.person(&["capture-pane", "-p"]);
+        let mut lines = screen.lines().enumerate();
+        let (row, line) = lines.find(|(_, l)| l.contains(text)).unwrap();
+        let column = line.split(text).next().unwrap().chars().count() + 1;
+        for end in ["M", "m"] {
+            self.person_uses_the_mouse(&format!("0;{column};{}{end}", row + 1));
+        }
+    }
+    /// A mouse action in the form that a terminal sends: button, column, row, and M or m. It must
+    /// arrive in one piece.
+    pub fn person_uses_the_mouse(&self, action: &str) {
+        self.person(&["set-buffer", "-b", "mouse", &format!("\x1b[<{action}")]);
+        // New versions of tmux change control characters without -S. Old versions do not know -S,
+        // and the first success deletes the buffer.
+        for flags in ["-dS", "-d"] {
+            self.person(&["paste-buffer", flags, "-b", "mouse"]);
+        }
+    }
     pub fn person_opens_the_team(&self) {
         let inner = format!("TMUX_TMPDIR={}", self.path("tmux").display());
         let program = env!("CARGO_BIN_EXE_brigade");

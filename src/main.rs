@@ -1,8 +1,11 @@
 mod agents;
 mod mail;
+mod page;
 mod team;
+mod term;
 mod tickets;
 mod tmux;
+mod view;
 mod watch;
 use agents::Start;
 use anyhow::{Context, Result};
@@ -68,6 +71,8 @@ enum Action {
     RunAgent { name: String },
     #[command(hide = true)]
     Watch,
+    #[command(hide = true)]
+    ShowTicket { number: String },
 }
 
 const WARNING: &str = "The agents can do everything on this computer that you can do, without a question.\nUse them only with repositories that you trust.";
@@ -218,6 +223,7 @@ fn execute() -> Result<()> {
         }
         Action::RunAgent { name } => team.run_agent(&name)?,
         Action::Watch => watch::watch(&team)?,
+        Action::ShowTicket { number } => team.show_ticket(&number)?,
     }
     Ok(())
 }

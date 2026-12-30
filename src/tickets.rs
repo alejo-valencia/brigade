@@ -1,8 +1,8 @@
 //! Tickets are files that the agents write. Brigade only shows the open ones in the list.
 use crate::team::Team;
-use std::fs;
+use std::{fs, path::PathBuf};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ticket {
     pub number: String,
     pub title: String,
@@ -11,7 +11,7 @@ pub struct Ticket {
 }
 impl Ticket {
     /// Agents write these files by hand, so a small mistake must not hide a ticket.
-    fn parse(file: &str, text: &str) -> Self {
+    pub fn parse(file: &str, text: &str) -> Self {
         let head = text.trim_start().strip_prefix("---").unwrap_or_default();
         let head = head.split("\n---").next().unwrap_or_default();
         let find = |key: &str| {
@@ -38,12 +38,23 @@ impl Ticket {
     }
 }
 impl Team {
-    /// The open tickets in `.brigade/tickets`, in the order of their file names.
-    pub fn tickets(&self) -> Vec<Ticket> {
+    fn ticket_files(&self) -> Vec<PathBuf> {
         let folder = fs::read_dir(self.dir.join("tickets")).into_iter().flatten();
         let mut files: Vec<_> = folder.flatten().map(|f| f.path()).collect();
         files.retain(|f| f.extension().is_some_and(|e| e == "md"));
         files.sort();
+        files
+    }
+    pub fn ticket_file(&self, number: &str) -> Option<PathBuf> {
+        let mut files = self.ticket_files().into_iter();
+        files.find(|f| {
+            let name = f.file_stem().unwrap_or_default().to_string_lossy();
+            name.split_once('-').map_or(&*name, |(n, _)| n) == number
+        })
+    }
+    /// The open tickets in `.brigade/tickets`, in the order of their file names.
+    pub fn tickets(&self) -> Vec<Ticket> {
+        let files = self.ticket_files();
         let tickets = files.iter().filter_map(|f| {
             let name = f.file_stem()?.to_string_lossy();
             Some(Ticket::parse(&name, &fs::read_to_string(f).ok()?))

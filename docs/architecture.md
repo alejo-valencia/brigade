@@ -1,6 +1,6 @@
 # How Brigade works
 
-Brigade opens terminals and carries messages. The agents make all decisions, and the rules are text. This page is for people who want to change Brigade or find the cause of a problem. To use Brigade, read the [README](../README.md).
+Brigade opens terminals and carries messages. The agents make all decisions, and the rules are text. This page is for people who want to change Brigade or find the cause of a problem. To use Brigade, read the [README](../README.md) and the [guide](guide.md).
 
 ## Parts
 

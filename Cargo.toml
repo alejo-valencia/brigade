@@ -1,6 +1,6 @@
 [package]
 name = "brigade"
-description = "A team of Copilot sessions in tmux that follows your written rules"
+description = "Runs a team of GitHub Copilot agents side by side in your terminal"
 version = "0.5.0"
 edition = "2021"
 rust-version = "1.89"

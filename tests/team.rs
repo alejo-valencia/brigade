@@ -23,7 +23,8 @@ hear() {
   printf '%s\n' "$1" | sed -n 's/^DO: //p' | while IFS= read -r line; do bash -c "$line" < /dev/null; done
 }
 [ -n "$first" ] && hear "$first"
-while printf '❯ ' && IFS= read -r line; do hear "$line"; done
+# The sign has a line of its own, also if several lines arrive at the same moment.
+while printf '\n❯ ' && IFS= read -r line; do hear "$line"; done
 "#;
 fn team() -> Stage {
     let stage = Stage::new(ROBOT);

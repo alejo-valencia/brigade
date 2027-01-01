@@ -1,4 +1,5 @@
 mod agents;
+mod credits;
 mod mail;
 mod page;
 mod team;
@@ -10,6 +11,7 @@ mod watch;
 use agents::Start;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use credits::aic;
 use mail::Kind;
 use std::io::{self, IsTerminal, Read, Write};
 use team::{Team, MAIN};
@@ -28,7 +30,7 @@ struct Cli {
 enum Action {
     /// Create the files of a team in this folder
     Init,
-    /// Show each agent, what it does, and its work now
+    /// Show each agent, what it does, its work now, and the credits
     List,
     /// Open a terminal for an agent and give it work
     Start {
@@ -51,6 +53,9 @@ enum Action {
         /// Use - to read it from standard input
         #[arg(allow_hyphen_values = true)]
         message: String,
+        /// The agent has nothing to report after this message, so its silence is not a problem
+        #[arg(long)]
+        no_answer: bool,
     },
     /// Show the screen of an agent
     Read { agent: String },
@@ -137,10 +142,11 @@ fn open() -> Result<()> {
     Session::open(&team)?.attach()
 }
 fn list(team: &Team) -> Result<()> {
-    for card in team.cards()? {
+    let cards = team.cards()?;
+    for card in &cards {
         let mut head = format!("{}: {}", card.agent.name, card.state());
-        if let Some(credits) = card.credits() {
-            head.push_str(&format!(", {credits}"));
+        if let Some(credits) = card.session {
+            head.push_str(&format!(", {} in this session", aic(credits)));
         }
         println!("{head}");
         println!("  does: {}", card.agent.does);
@@ -154,6 +160,14 @@ fn list(team: &Team) -> Result<()> {
     }
     for ticket in tickets {
         println!("  {}: {}", ticket.head(), ticket.title);
+    }
+    let costs = team.costs(&team.entries(), &cards)?;
+    let total: f64 = costs.iter().map(|c| c.1).sum();
+    if total > 0.0 {
+        println!("total of all sessions: {}", aic(total));
+        for (name, credits) in costs {
+            println!("  {name}: {}", aic(credits));
+        }
     }
     Ok(())
 }
@@ -188,7 +202,14 @@ fn execute() -> Result<()> {
             };
             println!("{}", team.start(order)?);
         }
-        Action::Send { to, message } => println!("{}", team.send(&to, &text(message)?)?),
+        Action::Send {
+            to,
+            message,
+            no_answer,
+        } => {
+            let kind = if no_answer { Kind::Info } else { Kind::Message };
+            println!("{}", team.send(&to, &text(message)?, kind)?);
+        }
         Action::Read { agent } => {
             team.agent(&agent)?;
             let session = Session::find(&team)?.context("the team is not open; run `brigade`")?;
@@ -207,8 +228,9 @@ fn execute() -> Result<()> {
                 let time = watch::clock(e.at);
                 match e.kind {
                     Kind::Work => println!("{time} {} started {}:", e.from, e.to),
-                    Kind::Message => println!("{time} {} to {}:", e.from, e.to),
+                    Kind::Message | Kind::Info => println!("{time} {} to {}:", e.from, e.to),
                     Kind::Silent => println!("{time} Brigade to {}:", e.to),
+                    Kind::Stop if e.from == e.to => println!("{time} {} ended:", e.to),
                     Kind::Stop => println!("{time} {} stopped {}:", e.from, e.to),
                 }
                 let text = if e.kind == Kind::Silent {

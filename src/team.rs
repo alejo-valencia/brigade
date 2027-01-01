@@ -182,6 +182,12 @@ impl Team {
         let own = Some(path(name)).filter(|p| p.is_file());
         own.or_else(copy).filter(|p| is_name(name) && p.is_file())
     }
+    /// The agent whose file this agent uses: `dev` for its copy `dev-2`.
+    pub fn original(&self, name: &str) -> String {
+        let file = self.file(name);
+        let stem = file.as_deref().and_then(Path::file_stem);
+        stem.map_or(name.into(), |s| s.to_string_lossy().into_owned())
+    }
     pub fn is_copy(&self, name: &str) -> bool {
         !self.dir.join("agents").join(format!("{name}.md")).is_file()
     }
@@ -196,7 +202,7 @@ impl Team {
         let short = file.file_name().unwrap_or_default().to_string_lossy();
         Agent::parse(name, &text).with_context(|| format!("agents/{short}"))
     }
-    fn names(&self) -> Result<Vec<String>> {
+    pub fn names(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
         for item in fs::read_dir(self.dir.join("agents"))? {
             let file = item?.path();

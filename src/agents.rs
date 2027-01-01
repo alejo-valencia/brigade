@@ -1,5 +1,6 @@
 //! Start, show and stop agents.
 use crate::{
+    credits::report,
     mail::{owed, sender, Entry, Kind},
     team::{Agent, Team, MAIN},
     tmux::{self, now, tmux, Pane, Session},
@@ -26,8 +27,8 @@ pub struct Run {
     pub folder: PathBuf,
     pub model: Option<String>,
     pub checkout: Option<Checkout>,
-    /// The credits of this conversation that a stop reported already.
-    credits: f64,
+    /// The credits of this conversation that are in the log already.
+    pub credits: f64,
 }
 /// A Git worktree of an agent.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -150,7 +151,7 @@ impl Team {
         let text = fs::read(self.run_dir(agent).join("run.json")).ok()?;
         serde_json::from_slice(&text).ok()
     }
-    fn save_run(&self, agent: &str, run: &Run) -> Result<()> {
+    pub fn save_run(&self, agent: &str, run: &Run) -> Result<()> {
         let folder = self.run_dir(agent);
         fs::create_dir_all(&folder)?;
         Ok(fs::write(
@@ -160,6 +161,7 @@ impl Team {
     }
     /// The next session of the main agent starts a new conversation.
     pub fn forget_conversation(&self) -> Result<()> {
+        self.settle_late(MAIN)?;
         self.save_run(MAIN, &Run::default())
     }
     pub fn start(&self, order: Start<'_>) -> Result<String> {
@@ -177,6 +179,7 @@ impl Team {
         }
         let folder = self.root.join(&agent.folder);
         ensure!(folder.is_dir(), "{} does not exist", folder.display());
+        self.settle_late(name)?;
         let from = sender();
         let text = format!("Message from {from}:\n{}", order.work.trim());
         let mut run = match self.last_run(name) {
@@ -255,8 +258,7 @@ impl Team {
         let mut said = vec![if open.is_empty() {
             format!("{name} was not open.")
         } else {
-            let used = self.used(name)?;
-            let used = used.map_or(String::new(), |c| format!("It used {c:.1} AI credits."));
+            let used = report(self.used(name)?);
             self.record(Kind::Stop, &sender(), name, &used)?;
             format!("Stopped {name}. {used}").trim_end().into()
         }];
@@ -289,27 +291,21 @@ impl Team {
         }
         Ok(said.join("\n"))
     }
-    /// The credits since the last start. Copilot writes the total of the conversation when it ends.
-    fn used(&self, name: &str) -> Result<Option<f64>> {
-        let file = self.run_dir(name).join("usage.json");
+    /// The credits since the last start. Copilot needs a moment to write them when it ends.
+    fn used(&self, name: &str) -> Result<f64> {
         for _ in 0..30 {
-            let text = fs::read(&file).unwrap_or_default();
-            let usage: serde_json::Value = serde_json::from_slice(&text).unwrap_or_default();
-            let total = usage["totalNanoAiu"].as_f64().map(|n| n / 1e9);
-            if let (Some(total), Some(mut run)) = (total, self.last_run(name)) {
-                let used = total - run.credits;
-                run.credits = total;
-                self.save_run(name, &run)?;
-                return Ok(Some(used).filter(|c| *c > 0.0));
+            if let Some(used) = self.settle(name)? {
+                return Ok(used);
             }
             sleep(Duration::from_millis(100));
         }
-        Ok(None)
+        Ok(0.0)
     }
     /// Become the Copilot session of an agent. This runs in its tmux window.
     pub fn run_agent(&self, name: &str) -> Result<()> {
         use std::os::unix::process::CommandExt;
         let agent = self.agent(name)?;
+        self.settle_late(name)?;
         let mut run = self.last_run(name).unwrap_or_default();
         if run.conversation.is_empty() {
             run.conversation = uuid::Uuid::new_v4().to_string();
@@ -401,7 +397,8 @@ impl Team {
                         .rev()
                         .find(|e| asked(e, &agent.name))
                         .map(|e| e.at),
-                    owes: owed(&entries, &agent.name).is_some(),
+                    owes: owed(&entries, &agent.name).map(|e| e.at),
+                    session: screen.as_deref().and_then(session_credits),
                     screen: screen.unwrap_or_default(),
                     agent,
                     pane,
@@ -411,7 +408,13 @@ impl Team {
     }
 }
 fn asked(entry: &Entry, agent: &str) -> bool {
-    entry.to == agent && matches!(entry.kind, Kind::Work | Kind::Message)
+    entry.to == agent && matches!(entry.kind, Kind::Work | Kind::Message | Kind::Info)
+}
+/// Copilot shows the credits of a session below its input line.
+fn session_credits(screen: &[String]) -> Option<f64> {
+    let line = screen.iter().rev().find(|l| l.contains(" AIC used"))?;
+    let (before, _) = line.split_once(" AIC used")?;
+    before.rsplit(' ').next()?.parse().ok()
 }
 /// An agent as the list shows it.
 pub struct Card {
@@ -422,8 +425,10 @@ pub struct Card {
     /// Messages that are not in its terminal yet.
     pub waiting: usize,
     since: Option<i64>,
-    /// It got work or a message, and has not sent a message since then.
-    pub owes: bool,
+    /// When it got work or a message, if it has not sent a message since then.
+    pub owes: Option<i64>,
+    /// The credits of its open conversation.
+    pub session: Option<f64>,
 }
 fn duration(seconds: i64) -> String {
     match seconds {
@@ -449,13 +454,6 @@ impl Card {
             return format!("working{}", since.unwrap_or_default());
         }
         format!("idle {}", duration(pane.quiet))
-    }
-    /// Copilot shows the credits of a session below its input line.
-    pub fn credits(&self) -> Option<String> {
-        let line = self.screen.iter().rev().find(|l| l.contains(" AIC used"))?;
-        let (before, _) = line.split_once(" AIC used")?;
-        let number = before.rsplit(' ').next()?;
-        Some(format!("{number} AIC"))
     }
     /// Its work now, or what it does.
     pub fn details(&self) -> Vec<String> {

@@ -1,6 +1,7 @@
 //! The list beside the main agent: all agents and all open tickets at one look. It selects how much
 //! text it shows, so that everything fits. Only if its shortest form is too long, it scrolls.
 use crate::{
+    credits::aic,
     term::{cut, wrap, Color, Event, Line, BLUE, CORE, GRAY, GREEN, PURPLE, RED, YELLOW},
     tickets::Ticket,
 };
@@ -20,6 +21,7 @@ pub struct Member {
     pub window: Option<String>,
     /// For example `working 4m`.
     pub state: Option<(Mood, String)>,
+    /// The credits of all its sessions.
     pub credits: Option<f64>,
     /// Its work now, or what it does.
     pub text: String,
@@ -37,6 +39,8 @@ pub struct News {
 #[derive(Clone, Debug, Default)]
 pub struct Facts {
     pub members: Vec<Member>,
+    /// The credits of the team since its first day.
+    pub credits: f64,
     pub tickets: Vec<Ticket>,
     /// The newest one is last.
     pub news: Vec<News>,
@@ -88,9 +92,17 @@ fn header(name: &str, right: &str, width: usize) -> Line {
 }
 fn member(m: &Member, room: usize, column: usize, width: usize) -> Vec<Line> {
     let name = format!("{:<column$}", m.name);
+    let credits = m.credits.map_or(Line::default(), |c| {
+        let text = Line::default();
+        if m.window.is_some() {
+            text.text(aic(c))
+        } else {
+            text.dim(aic(c))
+        }
+    });
     let Some(window) = &m.window else {
         let text = Line::default().dim(format!("   {name}  {}", m.text));
-        return vec![text.cut(width)];
+        return vec![text.right(credits, width)];
     };
     let mut head = Line::default().dim(format!("{window:>2} ")).bold(name);
     if let Some((mood, state)) = &m.state {
@@ -101,8 +113,6 @@ fn member(m: &Member, room: usize, column: usize, width: usize) -> Vec<Line> {
         };
         head = head.text(" ").label(color, state);
     }
-    let credits = m.credits.map_or(String::new(), |c| format!("{c:.1} AIC"));
-    let credits = Line::default().text(credits);
     let waits = match m.waiting {
         0 => None,
         1 => Some("1 message waits".to_owned()),
@@ -163,9 +173,8 @@ fn blocks(facts: &Facts, room: usize, width: usize) -> Vec<Block> {
         blocks.push((None, lines));
         gap(&mut blocks, true);
     }
-    let credits: f64 = facts.members.iter().filter_map(|m| m.credits).sum();
-    let credits = if credits > 0.0 {
-        format!("{credits:.1} AIC")
+    let credits = if facts.credits > 0.0 {
+        format!("total {}", aic(facts.credits))
     } else {
         String::new()
     };
@@ -410,6 +419,7 @@ mod tests {
         });
         Facts {
             members: members.collect(),
+            credits: 16483.2,
             tickets: tickets.collect(),
             news: news.collect(),
             prefix: "ctrl+b".into(),
@@ -450,7 +460,8 @@ mod tests {
             "{roomy}"
         );
         assert!(roomy.contains(" waiting for you   dev"), "{roomy}");
-        assert!(roomy.contains("40.0 AIC") && roomy.contains("10:08  dev → main  Message 8"));
+        assert!(roomy.contains("─ total 16,483 AIC\n"), "{roomy}");
+        assert!(roomy.contains("10:08  dev → main  Message 8"), "{roomy}");
         let keys = |width| text(&View::default().draw(&facts, width, 60)[59..]);
         assert_eq!(
             keys(56).trim(),

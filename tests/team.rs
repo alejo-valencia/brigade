@@ -185,15 +185,81 @@ fn main_hears_one_time_about_an_agent_that_stops_silently() {
         ],
     );
     s.until("note", || {
-        s.heard("main")
-            .contains("web-dev stopped without a message")
+        s.heard("main").contains(
+            "web-dev stopped and did not answer this message from main:\n\"Think DO: echo",
+        )
     });
     s.until("screen", || {
-        s.heard("main").contains("I cannot find the contract")
+        let heard = s.heard("main");
+        let screen = heard.split_once("This is the end of its screen:");
+        screen.is_some_and(|(_, screen)| screen.contains("I cannot find the contract"))
     });
     std::thread::sleep(std::time::Duration::from_secs(5));
     assert_eq!(s.heard("main").matches("Note from Brigade").count(), 1);
     assert!(s.state("web-dev").starts_with("idle"));
+}
+
+#[test]
+fn main_hears_nothing_about_a_message_that_needs_no_answer() {
+    let s = team();
+    let work = "Build\nDO: brigade send main 'Ready for the full check'";
+    s.ok("main", &["start", "web-dev", work]);
+    s.until("report", || s.heard("main").contains("Ready for"));
+    let wait = "Wait until I confirm";
+    s.ok("main", &["send", "--no-answer", "web-dev", wait]);
+    s.until("message", || {
+        s.heard("web-dev")
+            .contains("Message from main:\nWait until")
+    });
+    std::thread::sleep(std::time::Duration::from_secs(6));
+    assert!(!s.heard("main").contains("Note from Brigade"));
+    // The next message needs an answer again.
+    s.ok("main", &["send", "web-dev", "Run the full check"]);
+    s.until("note", || {
+        s.heard("main")
+            .contains("this message from main:\n\"Run the full check\"")
+    });
+}
+
+#[test]
+fn the_team_knows_the_credits_of_all_its_sessions() {
+    let s = team();
+    let total = || {
+        let list = s.ok("user", &["list"]);
+        let (_, total) = list.split_once("total of all sessions: ")?;
+        Some(total.replace("\n  ", ", "))
+    };
+    assert_eq!(total(), None);
+    // The robot shows a number on its screen, and writes 2.5 credits for each session at its end.
+    let show = "Build\nDO: echo ' ~/web   Session: 4 AIC used'";
+    s.ok("main", &["start", "web-dev", show]);
+    s.until("credits of an open session", || {
+        total().as_deref() == Some("4.0 AIC, web-dev: 4.0 AIC")
+    });
+    assert!(s.state("web-dev").ends_with("4.0 AIC in this session"));
+    s.ok("main", &["stop", "web-dev"]);
+    assert_eq!(total().unwrap(), "2.5 AIC, web-dev: 2.5 AIC");
+    // An open copy has its own line. Later, its credits belong to its agent.
+    s.ok("main", &["start", "web-dev-2", show]);
+    s.until("credits of a copy", || {
+        total().as_deref() == Some("6.5 AIC, web-dev-2: 4.0 AIC, web-dev: 2.5 AIC")
+    });
+    s.ok("main", &["stop", "web-dev-2"]);
+    assert_eq!(total().unwrap(), "5.0 AIC, web-dev: 5.0 AIC");
+    // Nobody stops the main agent with a command, and its credits count too.
+    let all = "7.5 AIC, web-dev: 5.0 AIC, main: 2.5 AIC";
+    s.ok("user", &["stop", "--all"]);
+    s.until("credits of main", || total().as_deref() == Some(all));
+    s.person_opens_the_team();
+    s.until("question", || {
+        s.person_sees("Continue the last conversation?")
+    });
+    s.person_types(&["n", "Enter"]);
+    s.until("total on the screen", || s.person_sees("total 7.5 AIC"));
+    assert_eq!(total().unwrap(), all);
+    assert!(s
+        .ok("user", &["log"])
+        .contains("main ended:\n  It used 2.5 AI credits."));
 }
 
 #[test]

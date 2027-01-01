@@ -2,11 +2,11 @@
 //! waiting messages and reports silent agents.
 use crate::{
     agents::Card,
-    mail::{Entry, Kind},
+    mail::{silent, Entry, Kind},
     team::{Team, MAIN, USER},
     term::{Event, Screen, YELLOW},
     tickets::Ticket,
-    tmux::{prefix, readable, tmux, Pane, Session},
+    tmux::{now, prefix, readable, tmux, Pane, Session},
     view::{color, Act, Facts, Item, Member, Mood, News, View},
 };
 use anyhow::{bail, Context, Result};
@@ -35,9 +35,14 @@ fn news(e: &Entry) -> News {
     let words = e.text.lines().next().unwrap_or_default().split(' ');
     let text: Vec<_> = words.filter(|w| !w.contains("/.brigade/")).collect();
     let closed = if e.kind == Kind::Stop { "closed. " } else { "" };
+    let way = if e.from == e.to {
+        name(&e.to)
+    } else {
+        format!("{} → {}", name(&e.from), name(&e.to))
+    };
     News {
         time: clock(e.at),
-        way: format!("{} → {}", name(&e.from), name(&e.to)),
+        way,
         text: format!("{closed}{}", text.join(" ")),
     }
 }
@@ -53,10 +58,12 @@ fn mood(card: &Card) -> Option<Mood> {
     let busy = pane.quiet < 5;
     Some(if busy { Mood::Working } else { Mood::Idle })
 }
-fn facts(team: &Team, cards: &[Card]) -> Facts {
+fn facts(team: &Team, cards: &[Card]) -> Result<Facts> {
     let mut tickets = team.tickets();
     // What waits for the user comes first.
     tickets.sort_by_key(|t| color(&t.state) != YELLOW);
+    let entries = team.entries();
+    let costs = team.costs(&entries, cards)?;
     let member = |card: &Card| {
         let main = card.agent.name == MAIN;
         let work = card.run.as_ref().map_or("", |r| r.work.trim());
@@ -73,8 +80,8 @@ fn facts(team: &Team, cards: &[Card]) -> Facts {
             Some(mood) => Some((mood, card.state())),
             None => None,
         };
-        let credits = card.credits();
-        let credits = credits.and_then(|c| c.split(' ').next()?.parse().ok());
+        let mut costs = costs.iter().filter(|c| c.1 > 0.0);
+        let credits = costs.find(|c| c.0 == card.agent.name).map(|c| c.1);
         Member {
             name: card.agent.name.clone(),
             window: card.pane.as_ref().map(|p| p.window.clone()),
@@ -87,13 +94,13 @@ fn facts(team: &Team, cards: &[Card]) -> Facts {
     let mut members: Vec<_> = cards.iter().map(member).collect();
     let window = |m: &Member| m.window.as_ref().and_then(|w| w.parse::<usize>().ok());
     members.sort_by_key(|m| (m.window.is_none(), window(m)));
-    let entries = team.entries();
-    Facts {
+    Ok(Facts {
         news: entries.iter().map(news).collect(),
+        credits: costs.iter().map(|c| c.1).sum(),
         members,
         tickets,
         ..Facts::default()
-    }
+    })
 }
 
 /// Answer the trust question, deliver messages, and report agents that stopped silently.
@@ -103,13 +110,14 @@ fn serve(team: &Team, session: &Session, cards: &[Card], patience: i64) -> Resul
             continue;
         };
         let name = &card.agent.name;
+        let silent = |asked| silent(asked, now(), pane.quiet, patience);
         team.deliver(session, name)?;
         if name == MAIN {
             continue;
         }
         if card.screen.iter().any(|l| l.contains(TRUST)) {
             tmux(&["send-keys", "-t", &pane.id, "Enter"])?;
-        } else if card.owes && card.waiting == 0 && pane.quiet >= patience {
+        } else if card.waiting == 0 && card.owes.is_some_and(silent) {
             let text = readable(&card.screen);
             let lines: Vec<_> = text.lines().collect();
             let end = lines[lines.len().saturating_sub(20)..].join("\n");
@@ -192,6 +200,8 @@ struct Watch<'a> {
     place: Place,
     /// The options of the strip that are set already.
     states: HashMap<String, String>,
+    /// The last known credits of each conversation. A question hides them for some time.
+    credits: HashMap<String, f64>,
     popups: Vec<Child>,
 }
 impl Watch<'_> {
@@ -209,9 +219,16 @@ impl Watch<'_> {
         };
         view.tick(active == "1");
         self.cards = self.team.cards()?;
+        for card in &mut self.cards {
+            let Some(run) = &card.run else { continue };
+            if let Some(credits) = card.session {
+                self.credits.insert(run.conversation.clone(), credits);
+            }
+            card.session = self.credits.get(&run.conversation).copied();
+        }
+        let facts = facts(self.team, &self.cards)?;
         let prefix = std::mem::take(&mut self.facts.prefix);
-        self.facts = facts(self.team, &self.cards);
-        self.facts.prefix = prefix;
+        self.facts = Facts { prefix, ..facts };
         let Some(session) = Session::find(self.team)? else {
             return Ok(());
         };
@@ -298,6 +315,7 @@ pub fn watch(team: &Team) -> Result<()> {
         },
         place: Place::default(),
         states: HashMap::new(),
+        credits: HashMap::new(),
         popups: Vec::new(),
     };
     let (mut screen, mut view) = (Screen::open()?, View::default());

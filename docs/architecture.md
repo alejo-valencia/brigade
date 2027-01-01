@@ -8,8 +8,9 @@ Brigade opens terminals and carries messages. The agents make all decisions, and
 | --- | --- |
 | `src/main.rs` | The commands |
 | `src/team.rs` | The team files, `brigade init`, and the instructions for each session |
-| `src/agents.rs` | Start, continue and stop an agent, with its Git worktree and its credits |
+| `src/agents.rs` | Start, continue and stop an agent, with its Git worktree |
 | `src/tmux.rs` | The tmux session, its windows, the strip at the top, and the typing into a terminal |
+| `src/credits.rs` | The credits of the team and of each agent |
 | `src/mail.rs` | Messages, messages that wait, and notes about silent agents |
 | `src/tickets.rs` | Reads the tickets that agents write |
 | `src/watch.rs` | The program beside the main agent: it shows the list, opens what you select, and delivers the messages that wait |
@@ -30,7 +31,7 @@ There is no background service, no database and no network port. tmux keeps the 
   messages.jsonl               the log: one line for each start, message, note and stop
   run/<name>/run.json          the last session: conversation, work, folder and branch
   run/<name>/brigade.instructions.md   the text that Copilot loads for this agent
-  run/<name>/usage.json        the credits. Copilot writes them when a session ends
+  run/<name>/usage.json        the credits of a session that ended, until they are in the log
   run/waiting/                 messages that are not in a terminal yet
   worktrees/<name>.<number>/   the checkouts
 ```
@@ -80,11 +81,25 @@ Messages that wait for the same agent go together, so they start only one turn. 
 
 ## What happens when an agent is silent
 
-An agent owes an answer if the last log entry about it is work or a message *for* it. If it owes an answer and its terminal does not change for 20 seconds, the sender gets a note with the end of the screen. If the sender is not open, the main agent gets the note. This also reports errors that Copilot shows on its screen, for example a wrong model name.
+An agent owes an answer if the last log entry about it is work or a message *for* it. If it owes an answer and does nothing for 20 seconds after that entry, the sender gets a note with the message and the end of the screen. If the sender is not open, the main agent gets the note. This also reports errors that Copilot shows on its screen, for example a wrong model name or a lost connection.
+
+Only the sender knows if a message needs an answer. `--no-answer` tells it to Brigade: then the message changes nothing in what the receiver owes. The receiver does not see this option. In the first three days with two real teams, 21 of 25 notes were not useful: 13 were about messages such as "wait until I confirm", and 8 came immediately after a message, because Brigade counted the quiet time before it. The other 4 reported a lost connection, always after a later message and not after the first work. So Brigade checks each message that does not have the option.
+
+While a command runs in the background, Copilot changes its screen, so a long test is not silence.
 
 ## What happens when an agent stops
 
-Brigade closes the window and reads the credits. `git worktree remove` deletes the checkout only if it has no changed or new files. Git does not count ignored files, so they go with the checkout. The branch goes only if it is merged or has no commits of its own. In all other cases, the work stays and `brigade stop` tells you where it is.
+Brigade closes the window, reads the credits and writes them into the log. `git worktree remove` deletes the checkout only if it has no changed or new files. Git does not count ignored files, so they go with the checkout. The branch goes only if it is merged or has no commits of its own. In all other cases, the work stays and `brigade stop` tells you where it is.
+
+## Where the credits come from
+
+The total of the team has three parts:
+
+- **Sessions that Brigade stopped:** the log has their credits, for example `It used 17.9 AI credits.`
+- **Sessions that ended in another way,** for example if you left the main agent: Copilot wrote `usage.json`. The next start writes these credits into the log and deletes the file, so that they do not count two times.
+- **Open sessions:** the footer of Copilot shows the credits. A question can hide the footer, so the list remembers the last number.
+
+Copilot counts for a conversation. After `--continue`, `run.json` knows which part is in the log already. The total does not contain a session that ended so hard that Copilot wrote no file, for example after a power failure.
 
 ## Decisions
 
@@ -107,7 +122,7 @@ These facts are true for Copilot CLI 1.0.129 and tmux 3.4 to 3.8. If a new versi
 | Files named `*.instructions.md` with `applyTo: "**"` in `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` become a part of the system prompt | The rules |
 | `--session-id` starts a conversation or continues it | `--continue` |
 | The usage file has the total of the conversation. Copilot writes it also after a hard stop | The credits of each session |
-| The footer shows `Session: <number> AIC used` | The credits in the list |
+| The footer shows `Session: <number> AIC used`, the total of the conversation | The credits of open sessions |
 | `ctrl+s` sets a draft aside | Drafts that somebody forgot |
 | A word such as `@file` opens a list, and Enter selects an item | A space after each message closes the list |
 | `COPILOT_MASCOT_BLINK=0` stops the animation in the header | The idle time of an agent |

@@ -18,7 +18,9 @@ pub enum Kind {
     /// The first text for an agent that was started.
     Work,
     Message,
-    /// The agent stopped without a message, and Brigade told somebody.
+    /// A message that needs no answer.
+    Info,
+    /// The agent stopped without an answer, and Brigade told somebody.
     Silent,
     Stop,
 }
@@ -59,11 +61,11 @@ impl Team {
         entries.filter_map(Result::ok).collect()
     }
     /// Send a message. Returns what happened to it.
-    pub fn send(&self, to: &str, text: &str) -> Result<String> {
+    pub fn send(&self, to: &str, text: &str, kind: Kind) -> Result<String> {
         ensure!(!text.trim().is_empty(), "the message is empty");
         let from = sender();
         if to == USER {
-            self.record(Kind::Message, &from, to, text)?;
+            self.record(kind, &from, to, text)?;
             return Ok(if self.notify(&from, text)? {
                 "The user got a notification.".into()
             } else {
@@ -76,7 +78,7 @@ impl Team {
         session.pane(to)?.with_context(|| {
             format!("{to} is not open; start it with `brigade start {to} \"<work>\"`")
         })?;
-        self.record(Kind::Message, &from, to, text)?;
+        self.record(kind, &from, to, text)?;
         self.queue(to, &format!("Message from {from}:\n{}", text.trim()))?;
         self.deliver(&session, to)?;
         Ok(if self.waiting(to)?.is_empty() {
@@ -150,7 +152,7 @@ impl Team {
         }
         Ok(())
     }
-    /// Tell the agent that gave the work about an agent that stopped without a message.
+    /// Tell the agent that gave the work about an agent that stopped without an answer.
     pub fn report_silence(&self, session: &Session, agent: &str, screen: &str) -> Result<()> {
         let entries = self.entries();
         let Some(last) = owed(&entries, agent) else {
@@ -158,9 +160,17 @@ impl Team {
         };
         let open = last.from != USER && session.pane(&last.from)?.is_some();
         let to = if open { &last.from } else { MAIN };
-        self.record(Kind::Silent, agent, to, "stopped without a message")?;
+        self.record(Kind::Silent, agent, to, "stopped without an answer")?;
+        let asked: String = last.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let more = if asked.chars().count() > 200 {
+            "…"
+        } else {
+            ""
+        };
+        let asked: String = asked.chars().take(200).collect();
+        let from = &last.from;
         let text = format!(
-            "Note from Brigade: {agent} stopped without a message. This is the end of its screen:\n\n{screen}\n\nIf its work is not complete, send it a message."
+            "Note from Brigade: {agent} stopped and did not answer this message from {from}:\n\"{asked}{more}\"\n\nThis is the end of its screen:\n\n{screen}\n\nIf its work is not complete, send it a message. If this message needed no answer, do nothing now, and use `brigade send --no-answer` for such messages."
         );
         self.queue(to, &text)?;
         self.deliver(session, to)
@@ -168,10 +178,15 @@ impl Team {
 }
 /// The work or message that an agent has not answered yet.
 pub fn owed<'a>(entries: &'a [Entry], agent: &str) -> Option<&'a Entry> {
-    let about = |e: &&Entry| e.from == agent || e.to == agent;
+    let about = |e: &&Entry| e.from == agent || (e.to == agent && e.kind != Kind::Info);
     let last = entries.iter().rev().find(about)?;
     let asks = matches!(last.kind, Kind::Work | Kind::Message);
     (last.to == agent && asks).then_some(last)
+}
+/// An agent did nothing for `patience` seconds after the work or message that it owes an answer for.
+/// Its terminal can be quiet for a long time before that, and this does not count.
+pub fn silent(asked: i64, now: i64, quiet: i64, patience: i64) -> bool {
+    quiet.min(now - asked) >= patience
 }
 
 #[cfg(test)]
@@ -200,5 +215,35 @@ mod tests {
         log.push(entry(Kind::Message, "main", "web-dev"));
         log.push(entry(Kind::Stop, "main", "web-dev"));
         assert!(owed(&log, "web-dev").is_none());
+    }
+
+    #[test]
+    fn a_message_that_needs_no_answer_changes_nothing_for_its_receiver() {
+        let entry = |kind, from: &str, to: &str| Entry {
+            at: 0,
+            kind,
+            from: from.into(),
+            to: to.into(),
+            text: String::new(),
+        };
+        let mut log = vec![
+            entry(Kind::Work, "main", "web-dev"),
+            entry(Kind::Info, "main", "web-dev"),
+        ];
+        // The work is still open.
+        assert_eq!(owed(&log, "web-dev").unwrap().kind, Kind::Work);
+        // A report is an answer, also if it needs no answer itself.
+        log.push(entry(Kind::Info, "web-dev", "main"));
+        assert!(owed(&log, "web-dev").is_none());
+        log.push(entry(Kind::Info, "main", "web-dev"));
+        assert!(owed(&log, "web-dev").is_none());
+    }
+
+    #[test]
+    fn the_time_before_a_message_is_not_silence() {
+        // The agent waited for ten minutes, and the message came two seconds ago.
+        assert!(!silent(1000, 1002, 600, 20));
+        assert!(!silent(1000, 1060, 5, 20));
+        assert!(silent(1000, 1025, 21, 20));
     }
 }

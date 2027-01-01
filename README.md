@@ -40,7 +40,7 @@ brigade
 The first time, Brigade asks you and then creates the team files. After that, it opens tmux with the main agent, and beside it the list of all agents and tickets:
 
 <p align="center">
-  <img src="docs/assets/screen.png" width="900" alt="Brigade in a terminal. A strip at the top shows the brand, the team and one tab for each agent. The main agent is on the left. The list on the right shows the agents with their work and credits, four tickets with colored states, and the last messages.">
+  <img src="docs/assets/screen.png" width="900" alt="Brigade in a terminal. A strip at the top shows the brand, the team and one tab for each agent. The main agent is on the left. The list on the right shows the agents with their work and credits, the total credits of the team, four tickets with colored states, and the last messages.">
 </p>
 
 Write your goal to the main agent. The list always shows the full team, and you do not need to scroll: in a small window, it shows less text.
@@ -135,12 +135,14 @@ You and the agents use the same commands.
 | --- | --- |
 | `brigade` | Opens the team |
 | `brigade init` | Creates the team files, and starts nothing |
-| `brigade list` | Shows each agent, what it does, its work now, and the open tickets |
+| `brigade list` | Shows each agent, what it does, its work now, the open tickets, and the credits of the team |
 | `brigade start web-dev "..."` | Opens a window for an agent and gives it work |
 | `brigade send web-dev "..."` | Sends a message. `brigade send user "..."` shows you a notification |
 | `brigade read web-dev` | Shows the screen of an agent |
 | `brigade stop web-dev` | Closes an agent. `brigade stop --all` closes the team |
 | `brigade log` | Shows the last 20 messages. `-n 50` shows more |
+
+`brigade send --no-answer` is for a message such as "wait until I confirm". Without this option, the sender gets a note if the agent stops and does not answer.
 
 `brigade start` has three options:
 
@@ -151,11 +153,13 @@ You and the agents use the same commands.
 ## What Brigade does for the team
 
 - **It types messages into the terminal of an agent.** A busy agent reads a message during its work. If you type there, the message waits until your input line is free.
-- **It tells the team about silence.** If an agent stops and sends no message, the agent that gave it the work gets a note after 20 seconds, with the end of its screen.
+- **It tells the team about silence.** If an agent does not answer its work or a message and does nothing for 20 seconds, the sender gets a note with the end of its screen. So a lost connection does not stay hidden.
 - **It keeps the work.** When an agent stops, its commits stay on its branch. Brigade removes a checkout only if it has no uncommitted files, and a branch only if it is merged or has no commits of its own. Files that Git ignores, such as `.env`, go with the checkout.
 - **It gives each agent the rules as a part of its session.** They stay there when a long conversation is shortened.
 
-Brigade does not block anything: no required checks, no limits for files, and no credit limit. The list shows the AI credits (AIC) that each open agent used. Every session uses your Copilot plan.
+Brigade does not block anything: no required checks, no limits for files, and no credit limit. Every session uses your Copilot plan.
+
+**The list shows what the team costs.** The total is in the line `Agents`, in AI credits (AIC). It contains all sessions since the first day of the team, also those that are closed. Below it, each agent has its own total. `brigade list` shows the same numbers, and the credits of each open session. There are no numbers for tickets, because one session can work on several tickets.
 
 ## Use a team on a server
 

@@ -6,7 +6,7 @@ use crate::{
     team::{Team, MAIN, USER},
     term::{Event, Screen, YELLOW},
     tickets::Ticket,
-    tmux::{now, prefix, readable, tmux, Pane, Session},
+    tmux::{asks, now, prefix, readable, tmux, Pane, Session},
     view::{color, Act, Facts, Item, Member, Mood, News, View},
 };
 use anyhow::{bail, Context, Result};
@@ -52,6 +52,9 @@ fn mood(card: &Card) -> Option<Mood> {
         return Some(Mood::Failed);
     }
     if card.agent.name == MAIN {
+        if asks(&card.screen) {
+            return Some(Mood::Asks);
+        }
         let busy = card.screen.iter().any(|l| l.contains(BUSY));
         return busy.then_some(Mood::Working);
     }
@@ -76,6 +79,7 @@ fn facts(team: &Team, cards: &[Card]) -> Result<Facts> {
         };
         let mood = mood(card);
         let state = match mood {
+            Some(Mood::Asks) => Some((Mood::Asks, "asks you".into())),
             Some(mood) if main => Some((mood, "working".into())),
             Some(mood) => Some((mood, card.state())),
             None => None,
@@ -134,6 +138,7 @@ fn mark(cards: &[Card], known: &mut HashMap<String, String>) -> Result<()> {
             Some(Mood::Working) => "working",
             Some(Mood::Failed) => "failed",
             Some(Mood::Idle) => "idle",
+            Some(Mood::Asks) => "asks",
             None => "",
         };
         if known.insert(pane.id.clone(), state.into()).as_deref() != Some(state) {

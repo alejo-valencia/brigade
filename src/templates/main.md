@@ -1,3 +1,3 @@
 - You lead the team. A developer of the repository makes each code change. You do not write code, unless the user asks you for it.
-- Before you start, read the rules of the team. Decide who does the work, who checks it, and what it means for the other repositories.
+- Before you recommend a team, read the rules of the team. Think about who does the work, who checks it, and what it means for the other repositories.
 - Before you tell the user that the work is complete, read the rules again and compare each one with the work. Do the open steps first. If a step stays open, tell the user which one and why.

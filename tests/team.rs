@@ -19,6 +19,7 @@ done
 trap 'n=$(wc -l < "$notes/conversations"); echo "{\"totalNanoAiu\":$((n * 2500000000))}" > "$usage"; exit' EXIT HUP
 hear() {
   printf '%s\n' "$1" >> "$notes/heard"
+  [ "$1" = ASK ] && { printf '\n Copilot needs information.\n  ❯ QA\n esc cancel\n'; IFS= read -rsn1 -d '' key; printf '\n'; }
   printf '%s\n' "$1" | sed -n 's/^DO: //p' | while IFS= read -r line; do bash -c "$line" < /dev/null; done
 }
 [ -n "$first" ] && hear "$first"
@@ -98,6 +99,10 @@ fn an_agent_works_in_its_own_checkout_and_reports_to_main() {
         .starts_with("Message from main:\nAdd discounts"));
     assert_eq!(s.file(".brigade/run/web-dev/models"), "small\n");
     let rules = s.file(".brigade/run/web-dev/brigade.instructions.md");
+    assert!(!rules.contains("You are Brigade"));
+    assert!(s
+        .file(".brigade/run/main/brigade.instructions.md")
+        .contains("You are Brigade"));
     for text in [
         "You are `web-dev`",
         "Prices are in cents.",
@@ -174,6 +179,28 @@ fn a_person_opens_the_team_and_messages_wait_while_the_person_types() {
 }
 
 #[test]
+fn a_question_of_main_waits_for_the_person_and_not_for_an_empty_chair() {
+    let s = team();
+    s.person_opens_the_team();
+    s.until("list", || s.person_sees("click open") && s.person_sees("❯"));
+    s.person_types(&["ASK", "Enter"]);
+    s.until("question", || {
+        s.person_sees("Copilot needs information.") && s.person_sees("asks you")
+    });
+    let said = s.ok("web-dev", &["send", "main", "Ready"]);
+    assert_eq!(said, "main gets it when its input line is free.");
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(!s.heard("main").contains("Ready"));
+    // The person leaves the team, so nobody answers.
+    s.person_types(&["C-b", "d"]);
+    s.until("note and message", || {
+        let heard = s.heard("main");
+        let note = heard.find("Automatic note: nobody is at the terminal");
+        note.is_some_and(|n| heard[n..].contains("Message from web-dev:\nReady"))
+    });
+}
+
+#[test]
 fn main_hears_one_time_about_an_agent_that_stops_silently() {
     let s = team();
     s.ok(
@@ -195,7 +222,7 @@ fn main_hears_one_time_about_an_agent_that_stops_silently() {
         screen.is_some_and(|(_, screen)| screen.contains("I cannot find the contract"))
     });
     std::thread::sleep(std::time::Duration::from_secs(5));
-    assert_eq!(s.heard("main").matches("Note from Brigade").count(), 1);
+    assert_eq!(s.heard("main").matches("Automatic note").count(), 1);
     assert!(s.state("web-dev").starts_with("idle"));
 }
 
@@ -212,7 +239,7 @@ fn main_hears_nothing_about_a_message_that_needs_no_answer() {
             .contains("Message from main:\nWait until")
     });
     std::thread::sleep(std::time::Duration::from_secs(6));
-    assert!(!s.heard("main").contains("Note from Brigade"));
+    assert!(!s.heard("main").contains("Automatic note"));
     // The next message needs an answer again.
     s.ok("main", &["send", "web-dev", "Run the full check"]);
     s.until("note", || {
@@ -578,7 +605,7 @@ fn a_message_for_the_user_is_a_notification() {
         s.ok("main", &ask);
         let shown = fs::read_to_string(s.path("bin/shown")).unwrap();
         assert!(
-            shown.ends_with("10 or 15 percent?\" & (quit)\nBrigade: main\n"),
+            shown.ends_with("10 or 15 percent?\" & (quit)\nBrigade\n"),
             "{shown}"
         );
         return;
@@ -595,7 +622,6 @@ fn a_message_for_the_user_is_a_notification() {
     assert!(s.ok("main", &ask).contains("got a notification"));
     s.until("notification", || {
         let bytes = fs::read(&file).unwrap_or_default();
-        String::from_utf8_lossy(&bytes)
-            .contains("\x1b]9;Brigade: main: 10 or 15 percent?\" & (quit)\x07")
+        String::from_utf8_lossy(&bytes).contains("\x1b]9;Brigade: 10 or 15 percent?\" & (quit)\x07")
     });
 }

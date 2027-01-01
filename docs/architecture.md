@@ -56,6 +56,8 @@ There is no background service, no database and no network port. tmux keeps the 
 
 The instruction file contains the text of `src/templates/agent.md`, then `TEAM.md`, then the text of the agent. Copilot loads it through `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` as a part of the system prompt. Thus the rules stay when Copilot shortens a long conversation. The main agent does not get `--no-ask-user`, because you are at its terminal.
 
+The main agent also gets `src/templates/brigade.md`, between the text for all agents and `TEAM.md`. This text makes it speak as Brigade and agree the team for each new task. It is a part of the program and not a file of the team, so each team has it after an update. A rule in `TEAM.md` is stronger than this text.
+
 ## What you see
 
 **The strip at the top** is the status line of tmux with a format of our own (`status-format[0]`). It shows the brand, the team, and a tab for each window. `src/watch.rs` writes the state of an agent into the option `@state` of its window, and the number of tickets that wait for you into `@waits`. It writes only changes, because each one draws the screen again.
@@ -72,7 +74,7 @@ The list draws on the second screen of the terminal, which has no history. Thus 
 
 1. `brigade send` writes the message to the log and to `run/waiting/`.
 2. It reads the line with the cursor in the terminal of the receiver. If the input area is empty, it pastes the text and presses Enter. A busy agent reads the message during its present turn. An idle agent starts a new turn.
-3. If you type there, or if a question is open, the message waits. The list tries again each second.
+3. If you type there, or if a question form is open, the message waits. The list tries again each second. If nobody pressed a key in the team for 5 minutes, Brigade closes the form with Escape and sends the message with a note: the main agent must not guess the answers.
 4. If there is a draft and you pressed no key in the team for 30 seconds, Brigade sets the draft aside and sends the message. Copilot gives the draft back.
 
 A message for `user` is a notification of macOS. On other systems, Brigade writes the sequence OSC 9 into the terminal of the list, and tmux gives it to the terminal of each person who looks at the team. This also works through SSH. If nobody looks at the team, the sender is told so, and the message stays in the list.
@@ -109,6 +111,7 @@ Copilot counts for a conversation. After `--continue`, `run.json` knows which pa
 | A message is typed into the terminal | It works for busy and idle sessions, and you see each message. The sender needs only a shell |
 | Each developer works in its own Git worktree | Two agents in one folder overwrite each other's files. All worktrees share the branches of the repository, so QA can check a commit directly |
 | Agents start with `--allow-all` | Nobody is at their terminals to answer a question |
+| The main agent asks about the team before each new task | Each task needs different roles, and only the user knows how much a mistake costs. An earlier text had a fixed way with QA for each change |
 | The main agent does not write code by default | With an earlier text, it worked alone and forgot the other rules in 3 of 4 trials. You can change this in `agents/main.md` |
 
 ## What the code expects from Copilot and tmux
@@ -123,6 +126,7 @@ These facts are true for Copilot CLI 1.0.129 and tmux 3.4 to 3.8. If a new versi
 | `--session-id` starts a conversation or continues it | `--continue` |
 | The usage file has the total of the conversation. Copilot writes it also after a hard stop | The credits of each session |
 | The footer shows `Session: <number> AIC used`, the total of the conversation | The credits of open sessions |
+| A question form has the title `Copilot needs information.` Escape closes it, and the turn continues | `asks you` in the list, and the end of a form that nobody answers |
 | `ctrl+s` sets a draft aside | Drafts that somebody forgot |
 | A word such as `@file` opens a list, and Enter selects an item | A space after each message closes the list |
 | `COPILOT_MASCOT_BLINK=0` stops the animation in the header | The idle time of an agent |
@@ -141,6 +145,6 @@ These facts are true for Copilot CLI 1.0.129 and tmux 3.4 to 3.8. If a new versi
 
 `cargo test` starts a small robot instead of Copilot, in a private tmux server. It covers the start, messages, drafts, silent agents, checkouts, credits, errors, and the list with the mouse, the keys and a narrow terminal.
 
-`cargo test --test copilot -- --ignored` starts the real Copilot CLI with a small model on your computer. It needs no account and no credits. It checks the facts in the table above that matter most: the rules in the system prompt, a message to a busy session, a message that ends with a file name, the trust question, and a continued conversation.
+`cargo test --test copilot -- --ignored` starts the real Copilot CLI with a small model on your computer. It needs no account and no credits. It checks the facts in the table above that matter most: the rules in the system prompt, a message to a busy session, a message that ends with a file name, the trust question, a question form that nobody answers, and a continued conversation.
 
 These tests do not show if real models follow the default rules. If you change a file in `src/templates/`, try it with real models before you publish it.

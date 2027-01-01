@@ -19,7 +19,8 @@ fn text(message: &Value) -> String {
         _ => String::new(),
     }
 }
-/// The model runs each line "DO: <command>" of the last message, and then says "Finished."
+/// The model runs each line "DO: <command>" of the last message, and then says "Finished." The
+/// command `ask_user <question>` opens a form.
 fn answer(mut stream: TcpStream, seen: &Mutex<Vec<Value>>) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let (mut line, mut length) = (String::new(), 0);
@@ -42,8 +43,21 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Vec<Value>>) -> std::io::Result<()
     let task = tasks.nth(done).filter(|_| request["tools"].is_array());
     let (delta, reason) = match task {
         Some(command) => {
-            let input = json!({"command":command,"description":"A step of the robot"}).to_string();
-            let function = json!({"name":"bash","arguments":input});
+            let (name, input) = match command.strip_prefix("ask_user ") {
+                Some(question) => {
+                    let role = json!({"type":"string","enum":["developer","QA"]});
+                    let form = json!({"properties":{"role":role}});
+                    (
+                        "ask_user",
+                        json!({"message":question,"requestedSchema":form}),
+                    )
+                }
+                None => {
+                    let description = "A step of the robot";
+                    ("bash", json!({"command":command,"description":description}))
+                }
+            };
+            let function = json!({"name":name,"arguments":input.to_string()});
             let call = json!({"index":0,"id":format!("call_{length}_{done}"),"type":"function","function":function});
             (
                 json!({"role":"assistant","tool_calls":[call]}),
@@ -176,6 +190,21 @@ fn a_team_of_real_copilot_sessions_works_together() {
     s.until("continued session", || {
         conversation("web-dev", "QA found a mistake.")
             .is_some_and(|c| c.contains("Children pay half."))
+    });
+
+    // A form waits for the person. When the person leaves, it closes, and the turn continues.
+    s.person_types(&["-l", "DO: ask_user Which role?"]);
+    thread::sleep(std::time::Duration::from_millis(500));
+    s.person_types(&["Enter"]);
+    s.until("form", || {
+        s.person_sees("Which role?") && s.person_sees("asks you")
+    });
+    let said = s.ok("web-dev", &["send", "main", "The mistake is corrected"]);
+    assert_eq!(said, "main gets it when its input line is free.");
+    s.person_types(&["C-b", "d"]);
+    s.until("message after the form", || {
+        conversation("main", "The mistake is corrected")
+            .is_some_and(|c| c.contains("nobody is at the terminal"))
     });
     s.ok("user", &["stop", "--all"]);
 }

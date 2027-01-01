@@ -13,7 +13,7 @@
   <a href="https://github.com/alejo-valencia/brigade/actions/workflows/ci.yml"><img alt="CI status on main" src="https://img.shields.io/github/actions/workflow/status/alejo-valencia/brigade/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;labelColor=253044"></a>
 </p>
 
-You talk with one main agent. It plans the work, starts the other agents, reads their reports, and tells you the result. Each agent is a normal Copilot session in its own tmux window. You can watch it and type in it at any time.
+You talk with Brigade, the main agent. For each new task, it recommends a team and asks you: which roles, how many developers, which branches. Then it starts the other agents, reads their reports, and tells you the result. Each agent is a normal Copilot session in its own tmux window. You can watch it and type in it at any time.
 
 Brigade is small on purpose. It opens the terminals and carries the messages. Everything else is a rule in a text file: who checks a change, when it merges, and what it means for your other repositories. The agents decide how to follow the rules.
 
@@ -54,6 +54,28 @@ Write your goal to the main agent. The list always shows the full team, and you 
 
 A green point in the strip shows an agent that works. A yellow note says how many tickets wait for you, in each window. On a narrow terminal, for example a phone, the list has its own tab with the name `team`.
 
+## Agree the team for each task
+
+Each task needs a different team. A small page needs one developer. A new sign-in can need a planner, two developers and a reviewer. So Brigade looks at the task first, and then asks you in a form:
+
+```text
+I recommend one developer and a separate check. A date error could put an order in the wrong month.
+
+ Roles:
+ ❯ ✓ Developer: builds the export
+   • Planner: not necessary for this size
+   ✓ QA: checks the file and the first and last day of a month
+   • Reviewer: no risk for security or stored data
+```
+
+It can also ask about the number of developers, the branches, and what is not clear in your request. Its recommendation is selected already, so <kbd>enter</kbd> accepts it. If you leave out a check, it tells you in the result that nobody else checked the work. If a role has no file yet, Brigade writes it.
+
+It does not ask about a tiny change, or if you name the team yourself: *"Use two developers and no QA."*
+
+While a form is open, the messages of the other agents wait, and the list shows `asks you`. If a message waits and nobody pressed a key for five minutes, the form closes. Brigade keeps the questions for you and continues with the other work.
+
+A rule in `TEAM.md` is stronger. For example: *"A QA agent checks each change. Do not ask about the team."*
+
 ## Write your rules
 
 ```text
@@ -68,7 +90,7 @@ A green point in the strip shows an agent that works. A yellow note says how man
 `TEAM.md` starts with a short set of useful rules. Change all of them. For example:
 
 ```markdown
-- A QA agent checks each code change before the merge. Text changes do not need this.
+- A reviewer reads each change of the payment code. Do not ask me about this.
 - After a web feature merges, build the same feature for iOS.
 - Use a cheaper model for simple work.
 - Do not push, unless the user asked for it.
@@ -125,7 +147,7 @@ The list beside the main agent shows all tickets that are not `done` or `dropped
 - At most two tickets are in work at the same time.
 ```
 
-If several tickets are in work, add `--no-ask-user` to the `args` of `main`. A question form holds the messages of the other agents until you answer it.
+If you want no forms, add `--no-ask-user` to the `args` of `main`. Then it asks in normal text.
 
 ## Commands
 

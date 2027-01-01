@@ -13,6 +13,11 @@ use std::{
 /// The sign at the start of Copilot's input line, and the start of the line above it. Copilot draws
 /// the second style when it knows the colors of the terminal.
 const PROMPTS: [(&str, &str); 2] = [("❯", "─"), ("┃", "╻")];
+/// The title of a question form of Copilot.
+const FORM: &str = "Copilot needs information.";
+/// If nobody pressed a key for this number of seconds, nobody answers a form.
+const LEFT: i64 = 300;
+const CLOSED: &str = "Automatic note: nobody is at the terminal, so your form is closed. Do not guess the answers. Write the open questions in the ticket, or in your answer if there is no ticket. Then continue with your other work.\n\n";
 
 pub fn now() -> i64 {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -268,10 +273,22 @@ impl Session {
         Ok(true)
     }
     /// Type a message into a terminal. Returns false if it must wait, because a person types there
-    /// or a question is open.
+    /// or answers a question.
     pub fn deliver(&self, terminal: &Pane, text: &str) -> Result<bool> {
         let pane = terminal.id.as_str();
         let before = input(pane)?;
+        let mut text = text.to_owned();
+        if before == Input::Closed && asks(&screen(terminal)?) && self.away()? > LEFT {
+            // The team must not stop because of a question that nobody sees.
+            tmux(&["send-keys", "-t", pane, "Escape"])?;
+            for _ in 0..20 {
+                sleep(Duration::from_millis(200));
+                if input(pane)? != Input::Closed {
+                    text.insert_str(0, CLOSED);
+                    break;
+                }
+            }
+        }
         if before == Input::Draft && self.away()? > 30 {
             // Copilot sets a forgotten draft aside with ctrl+s and gives it back later.
             tmux(&["send-keys", "-t", pane, "C-s"])?;
@@ -313,11 +330,13 @@ const STRIP: &str = concat!(
     "#[list=on]#[list=left-marker]< #[list=right-marker] >#[list=on]",
     "#{W:#[range=window|#{window_index} fg=#9ca3af] #{window_index} ",
     "#[fg=#f3f4f6]#{window_name}#{?#{==:#{@state},working},#[fg=#3fb950] ●,",
-    "#{?#{==:#{@state},failed},#[fg=#f85149] ●,#{?#{==:#{@state},idle},#[fg=#9ca3af] ○,}}}",
+    "#{?#{==:#{@state},asks},#[fg=#e2aa29] ●,",
+    "#{?#{==:#{@state},failed},#[fg=#f85149] ●,#{?#{==:#{@state},idle},#[fg=#9ca3af] ○,}}}}",
     " #[norange default],",
     "#[range=window|#{window_index} list=focus bg=#f3f4f6 fg=#111827 bold] #{window_index} ",
     "#{window_name}#{?#{==:#{@state},working},#[fg=#1a7f37] ●,",
-    "#{?#{==:#{@state},failed},#[fg=#cf222e] ●,#{?#{==:#{@state},idle},#[fg=#4b5563] ○,}}}",
+    "#{?#{==:#{@state},asks},#[fg=#9a6700] ●,",
+    "#{?#{==:#{@state},failed},#[fg=#cf222e] ●,#{?#{==:#{@state},idle},#[fg=#4b5563] ○,}}}}",
     " #[norange list=on default]}#[nolist align=right]",
     "#{?@waits,#[bg=#e2aa29 fg=#111827] #{@waits} #{?#{e|<:#{client_width},80},,",
     "#{?#{==:#{@waits},1},ticket,tickets} }#{?#{==:#{@waits},1},waits,wait}",
@@ -423,6 +442,10 @@ fn input_area(screen: &[String]) -> Option<(usize, &str)> {
     };
     (1..screen.len()).rev().find_map(find)
 }
+/// A question form of Copilot is open.
+pub fn asks(screen: &[String]) -> bool {
+    input_area(screen).is_none() && screen.iter().any(|l| l.trim() == FORM)
+}
 /// The part of a screen that is worth reading, without frames and the input area.
 pub fn readable(screen: &[String]) -> String {
     let frame = |c: char| c == ' ' || ('\u{2500}'..='\u{259f}').contains(&c);
@@ -454,6 +477,10 @@ mod tests {
             readable(&normal),
             "Tip\n❯ Message from main:\nBuild it\n● Ran 2 commands\nDone."
         );
+        assert!(!asks(&lines(&format!(" {FORM}\n Done.\n─────\n❯\n─────"))));
+        assert!(asks(&lines(&format!(
+            "─────\n {FORM}\n Roles:\n ❯ ✓ developer\n esc cancel\n─────"
+        ))));
         // A question has no input line. All of its text is important.
         let question = lines("╭────╮\n│ Do you agree? │\n│ ❯ 1. Yes │\n╰────╯");
         assert_eq!(readable(&question), "Do you agree?\n❯ 1. Yes");

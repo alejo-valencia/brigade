@@ -89,7 +89,11 @@ impl Team {
     }
     /// Show a notification. Returns false if nobody can see it now.
     fn notify(&self, from: &str, text: &str) -> Result<bool> {
-        let title = format!("Brigade: {from}");
+        // For the user, the main agent is Brigade itself.
+        let title = match from {
+            MAIN => "Brigade".into(),
+            other => format!("Brigade: {other}"),
+        };
         let text: String = text.chars().take(200).collect();
         if !cfg!(target_os = "macos") {
             let session = Session::find(self)?;
@@ -170,7 +174,7 @@ impl Team {
         let asked: String = asked.chars().take(200).collect();
         let from = &last.from;
         let text = format!(
-            "Note from Brigade: {agent} stopped and did not answer this message from {from}:\n\"{asked}{more}\"\n\nThis is the end of its screen:\n\n{screen}\n\nIf its work is not complete, send it a message. If this message needed no answer, do nothing now, and use `brigade send --no-answer` for such messages."
+            "Automatic note: {agent} stopped and did not answer this message from {from}:\n\"{asked}{more}\"\n\nThis is the end of its screen:\n\n{screen}\n\nIf its work is not complete, send it a message. If this message needed no answer, do nothing now, and use `brigade send --no-answer` for such messages."
         );
         self.queue(to, &text)?;
         self.deliver(session, to)

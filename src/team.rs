@@ -239,8 +239,13 @@ impl Team {
     pub fn instructions(&self, agent: &Agent, checkout: Option<&str>) -> Result<String> {
         let rules = fs::read_to_string(self.dir.join("TEAM.md"))?;
         let checkout = checkout.unwrap_or_default();
+        let lead = if agent.name == MAIN {
+            include_str!("templates/brigade.md")
+        } else {
+            ""
+        };
         Ok(format!(
-            "---\napplyTo: \"**\"\n---\n{}\n{}\n\n# Your own instructions\n\n{}\n",
+            "---\napplyTo: \"**\"\n---\n{}\n{lead}\n{}\n\n# Your own instructions\n\n{}\n",
             include_str!("templates/agent.md")
                 .replace("{name}", &agent.name)
                 .replace("{does}", &agent.does)

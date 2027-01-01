@@ -14,12 +14,12 @@ These rules are yours. Change them at any time. Each agent reads them when it st
 ## Quality
 
 - Run the tests before you report code.
-- A QA agent checks each code change before the merge. Text changes do not need this.
+- `main` agrees with the user who checks a change: QA, a reviewer, both or nobody.
 - Send a failed check to the same developer, with the exact steps. After two corrections that did not help, ask the user.
 
 ## Merge
 
-- `main` merges a branch after the check passes, and then runs the tests again.
+- `main` merges a branch after the agreed checks pass, and then runs the tests again. If nobody checks a change, its developer must run the tests first.
 - Do not push, publish, deploy or delete data, unless the user asked for it.
 
 ## Cost

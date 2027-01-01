@@ -12,6 +12,8 @@ pub enum Mood {
     Working,
     Idle,
     Failed,
+    /// It waits for an answer of the user.
+    Asks,
 }
 /// An agent as the list shows it.
 #[derive(Clone, Debug, Default)]
@@ -110,6 +112,7 @@ fn member(m: &Member, room: usize, column: usize, width: usize) -> Vec<Line> {
             Mood::Working => GREEN,
             Mood::Idle => GRAY,
             Mood::Failed => RED,
+            Mood::Asks => YELLOW,
         };
         head = head.text(" ").label(color, state);
     }

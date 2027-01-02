@@ -3,7 +3,7 @@
 # Tickets that run at the same time.
 agents: 3
 # AI credits for one ticket. At this point, Brigade asks you.
-limit: 100
+limit: 200
 # The model for the tickets. Without this line, your Copilot settings decide.
 # model: <name>
 # More options of the Copilot CLI for the tickets.

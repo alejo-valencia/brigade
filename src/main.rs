@@ -183,6 +183,9 @@ fn init() -> Result<Project> {
         println!("                 {folder}: {check}");
     }
     println!("  RULES.md       what every agent must know");
+    if project.dir.join("old/TEAM.md").exists() {
+        println!("The rules of your old team are in .brigade/old/TEAM.md. Copy what is still true to RULES.md.");
+    }
     Ok(project)
 }
 fn open() -> Result<()> {
@@ -236,7 +239,7 @@ fn list(project: &Project, results: usize) -> Result<String> {
     let all: Vec<_> = project.tickets().into_iter().map(see).collect();
     let mut text = project.board(&all).text(results);
     if session.is_none() {
-        text.push_str("\nThe queue is closed. `brigade` opens it, and then the work continues.");
+        text.push_str("\nThe queue is closed. `brigade` opens it.");
     }
     Ok(text)
 }

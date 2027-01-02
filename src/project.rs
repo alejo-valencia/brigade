@@ -32,7 +32,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             agents: 3,
-            limit: 100,
+            limit: 200,
             model: None,
             args: Vec::new(),
             repositories: BTreeMap::new(),

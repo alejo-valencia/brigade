@@ -398,16 +398,16 @@ fn problems_of_copilot_end_by_themselves_or_reach_the_user() {
         "{log}"
     );
     // At the credit limit, the user decides.
-    s.add("web", "Build more\nSAY: Session: 101 AIC used\nSAY: Session limit reached\nWHEN Continue. => brigade done Ready", &[]);
+    s.add("web", "Build more\nSAY: Session: 201 AIC used\nSAY: Session limit reached\nWHEN Continue. => brigade done Ready", &[]);
     s.until_is("2", "asks");
     let list = s.ok("user", &["list"]);
     assert!(
-        list.contains("This ticket used 101.0 AIC, and its limit is 100 AIC. Continue?"),
+        list.contains("This ticket used 201.0 AIC, and its limit is 200 AIC. Continue?"),
         "{list}"
     );
     s.ok("user", &["answer", "2"]);
     s.until_is("2", "done");
-    assert_eq!(s.file(".brigade/run/002/limits"), "100\n201\n");
+    assert_eq!(s.file(".brigade/run/002/limits"), "200\n401\n");
     // A program that cannot start is a question after some tries.
     s.setting("# args: []", "args: [--fail]");
     s.add("web", "Build again", &[]);

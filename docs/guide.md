@@ -1,17 +1,19 @@
 # Guide
 
-The details of Brigade: the screen, the rules, the agents, the tickets, the commands and the cost. To see what Brigade is and to install it, read the [README](../README.md).
+The details of Brigade: the screen, the tickets, the settings, the rules, the commands and the cost. To see what Brigade is and to install it, read the [README](../README.md).
 
 - [Install and update](#install-and-update)
+- [The first start](#the-first-start)
 - [The screen and the keys](#the-screen-and-the-keys)
-- [The team for each task](#the-team-for-each-task)
-- [Your rules](#your-rules)
-- [Your agents](#your-agents)
+- [Write a list](#write-a-list)
 - [Tickets](#tickets)
+- [What happens with a ticket](#what-happens-with-a-ticket)
+- [Settings](#settings)
+- [Rules](#rules)
 - [Commands](#commands)
-- [What Brigade does for the team](#what-brigade-does-for-the-team)
-- [What a team costs](#what-a-team-costs)
-- [Use a team on a server](#use-a-team-on-a-server)
+- [What it costs](#what-it-costs)
+- [Use it on a server](#use-it-on-a-server)
+- [Change from version 0.5](#change-from-version-05)
 - [Requirements and limits](#requirements-and-limits)
 - [Work on Brigade](#work-on-brigade)
 
@@ -24,7 +26,7 @@ brew install alejo-valencia/tap/brigade
 brew upgrade brigade        # later, for a new version
 ```
 
-After an update, run `brigade` one time. It replaces the list of an open team and does not interrupt the agents. An agent gets new instructions when it starts the next time.
+After an update, run `brigade` one time. It replaces the list and does not interrupt the agents.
 
 ### Install without Homebrew
 
@@ -43,190 +45,233 @@ With [Rust](https://rustup.rs), you can also build the newest code:
 cargo install --locked --git https://github.com/alejo-valencia/brigade
 ```
 
+## The first start
+
+Go to one repository, or to a folder that contains several, and run `brigade`. The first time, it finds your repositories and writes `.brigade/settings.yml`. Look at the commands in this file before you give it a large list:
+
+```yaml
+repositories:
+  "web":
+    setup: npm ci
+    check: npm test
+    # publish: git push
+```
+
+`check` is the important line. Brigade runs it before each merge, so it decides what gets into your branch. Without it, nothing is tested.
+
 ## The screen and the keys
 
-Go to the folder that contains your repositories, or to one repository, and run `brigade`. The first time, it asks you and then creates the team files. After that, it opens tmux with the main agent, and beside it the list of all agents and tickets:
+On the left is a Copilot session with the name `main`. You talk with it, and it writes the tickets. On the right is the list of all tickets:
 
 <p align="center">
-  <img src="assets/screen.png" alt="Brigade in a terminal. A strip at the top shows the brand, the team and one tab for each agent. The main agent is on the left. The list on the right shows the agents with their work and credits, the total credits of the team, two tickets with colored states, and the last messages.">
+  <img src="assets/screen.png" alt="Brigade in a terminal. The session of the user is on the left. The list on the right shows which tickets need the user, work, wait, come next and are done.">
 </p>
 
-Write your goal to the main agent. The list always shows the full team, and you do not need to scroll: in a small window, it shows less text.
+| Part of the list | Tickets in it |
+| --- | --- |
+| Needs you | The agent has a question. You see the question and the answer that it recommends |
+| Working | An agent works on it now. You see the time and the AI credits |
+| Waiting | Something outside is not ready, or the publish command runs |
+| Next | Ready to start, as soon as there is a free place, or after the tickets that it needs |
+| Drafts | Ideas, and problems that an agent found. They start only if you want it |
+| Done | The result in one line |
+
+The list shows less text if there is less space, so you see everything that is open without scrolling.
 
 | To | Do this |
 | --- | --- |
-| Open an agent | Click it in the list or in the strip at the top, or press <kbd>ctrl</kbd>+<kbd>b</kbd> and then its number |
-| Read a ticket | Click it. <kbd>esc</kbd> closes it |
-| Use the list with the keyboard | <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>→</kbd>. The arrows select, <kbd>enter</kbd> opens, <kbd>esc</kbd> goes back to the main agent |
-| Leave | <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>d</kbd>. The team continues, and `brigade` brings you back |
+| Read a ticket, or answer its question | Click it. Type your answer, or press only <kbd>enter</kbd> to accept the recommendation |
+| Watch an agent, or talk with it | Click its ticket under "Working", or its tab at the top. Or press <kbd>ctrl</kbd>+<kbd>b</kbd> and then the number of the ticket, from 1 to 9 |
+| Go back | Click `0 main` at the top, or press <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>0</kbd> |
+| Use the list with the keyboard | <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>→</kbd>. The arrows select, <kbd>enter</kbd> opens, <kbd>esc</kbd> goes back |
+| Leave | <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>d</kbd>. The work continues, and `brigade` brings you back |
 
-A green point in the strip shows an agent that works. A yellow note says how many tickets wait for you, in each window. On a narrow terminal, for example a phone, the list has its own tab with the name `team`.
+In each window, a yellow note at the top says how many questions wait for you. You also get a notification for a new question, and when all tickets are done. On a narrow terminal, for example a phone, the list has its own tab with the name `queue`.
 
-## The team for each task
+## Write a list
 
-Each task needs a different team. A small page needs one developer. A new sign-in can need a planner, two developers and a reviewer. So Brigade looks at the task first, and then asks you in a form about:
+Write to `main` what you want, one thing or twenty, in any form and language. It makes tickets from it and tells you what it decided. You can leave immediately, and you can add more at any time.
 
-- the roles, for example developer, planner, QA and reviewer
-- the number of developers and the branches
-- what is not clear in your request
+- **Small wishes** for the same repository become one ticket together, because each new session costs something.
+- **Large wishes** become tickets of their own. They run at the same time if they do not need each other.
+- **A very large task** becomes a few steps that run one after the other. Each step gets a fresh agent and the result of the step before.
 
-Its recommendation is selected already, so <kbd>enter</kbd> accepts it. If you leave out a check, it tells you in the result that nobody else checked the work. If a role has no file yet, Brigade writes it.
+Say what matters to you: how it must behave, what must not change, and how you will check it. Say also what an agent may decide alone.
 
-It does not ask about a tiny change, or if you name the team yourself: *"Use two developers and no QA."*
+You do not need `main` for this. `brigade add` puts a ticket into the queue from any terminal or script, and costs no credits:
 
-While a form is open, the messages of the other agents wait, and the list shows `asks you`. If a message waits and nobody pressed a key for five minutes, the form closes. Brigade keeps the questions for you and continues with the other work.
-
-A rule in `TEAM.md` is stronger. For example: *"A QA agent checks each change. Do not ask about the team."* If you want no forms, add `--no-ask-user` to the `args` of `main`. Then it asks in normal text.
-
-## Your rules
-
-```text
-.brigade/
-  TEAM.md            the rules for everybody
-  agents/
-    main.md          the agent that you talk with
-    web-dev.md       one file for each agent
-    web-qa.md
+```sh
+brigade add "The total of May is wrong: it counts refunds two times"
 ```
 
-`TEAM.md` starts with a short set of useful rules. Change all of them. For example:
+## Tickets
 
-```markdown
-- A reviewer reads each change of the payment code. Do not ask me about this.
-- After a web feature merges, build the same feature for iOS.
-- Use a cheaper model for simple work.
-- Do not push, unless the user asked for it.
-```
-
-A change applies to each agent that starts after it. You can also ask the main agent to improve the rules or the team: these files are normal text for it too.
-
-## Your agents
-
-To add an agent, add a file. Its name is the name of the agent. For two pieces of work at the same time, no second file is necessary: `ios-dev-2` is a copy that uses the file of `ios-dev`.
+A ticket is a file in `.brigade/tickets`, for example `014-fix-the-total-of-may.md`:
 
 ```markdown
 ---
-does: Builds and corrects the iOS app
-folder: ios
-worktree: true
-model: gpt-6.2-sol
-args: [--reasoning-effort, high]
+title: Fix the total of May
+state: ready
+folder: web
+after: [012, 013]
 ---
-- Use SwiftUI. Read docs/contract.md before you change a price.
-- Run the tests with `swift test`.
+
+The total counts refunds two times. ...
+
+Done when:
+- The total of May 2026 is 1,204.50.
+- A test covers a month with a refund.
 ```
 
 | Setting | Meaning |
 | --- | --- |
-| `does` | One line for the list, so that you and the other agents know what this agent is for |
-| `folder` | Where it works, from the folder that contains `.brigade` |
-| `worktree` | `true` gives each new work its own Git worktree and branch. Then two agents do not overwrite each other's files |
-| `model` | A Copilot model. Without it, your Copilot settings decide. A strong default model makes a team expensive |
-| `args` | More options for `copilot`, for example `--deny-tool=shell(git push)` |
+| `state` | Brigade writes it: `draft`, `ready`, `working`, `asks`, `waits`, `publishing`, `done` or `dropped` |
+| `folder` | Where the work is, from the folder that contains `.brigade` |
+| `after` | Start it when these tickets are merged |
+| `first: yes` | Start it before all others |
+| `checkout: no` | Work in the folder itself, for example for a live system. Such tickets of one folder run one after the other |
+| `model` | A Copilot model for this ticket |
 
-The text below the settings is for this agent only.
+Questions, your answers and the result come at the end of the same file. So each ticket is also the history of a change.
 
-## Tickets
+## What happens with a ticket
 
-If you give your team more than one piece of work, let the main agent write tickets. A ticket is a file in `.brigade/tickets`, for example `014-balance.md`:
+1. **Start.** Brigade creates a Git worktree and a branch such as `brigade/014-fix-the-total-of-may`, from the branch that is open in your repository. It runs `setup` and opens a Copilot session with the ticket. Your own files stay as they are.
+2. **Work.** One agent plans, builds and tests. No other agent checks its work: your tests do.
+3. **Merge.** The agent runs `brigade done`. Brigade puts its commits on top of the newest state of your branch and runs `check` there. Only if it passes, the work is merged. If not, or if two tickets changed the same lines, the agent gets the reason and corrects it. Merges of one repository happen one after the other.
+4. **Publish.** If there is a `publish` command, Brigade runs it after the merge. If it fails, the same agent gets the output and finds the cause.
 
-```markdown
----
-title: Fix the balance of May
-state: building
-agent: web-dev-2
----
-The words of the user, the plan, and the results.
+If something goes wrong on the way:
+
+| Problem | What Brigade does |
+| --- | --- |
+| Only you can decide something | The agent asks with a recommendation and closes. It uses no credits and no place in the queue until you answer, and then it continues with everything that it knew |
+| A service is down, or a long job must end | The agent gives Brigade a command that succeeds when it is ready. Brigade tries it after 1, 2, 5, 10 and then each 15 minutes, without credits. After 7 days it asks you |
+| Copilot has no connection, or you reached a rate limit | Brigade continues the session later, with the same times. New tickets wait |
+| The computer restarts, or a session crashes | `brigade` continues each open ticket in the same conversation and checkout |
+| An agent stops and does not say why | It gets a note, three times at most. Then you get a question with the end of its screen |
+| A ticket reaches its credit limit | You decide if it can continue |
+| Your own files are in the way of a merge | Nothing is overwritten. The agent asks you |
+
+## Settings
+
+`.brigade/settings.yml`:
+
+```yaml
+agents: 3              # tickets that run at the same time
+limit: 200             # AI credits for one ticket, before Brigade asks you
+model: gpt-6.2-sol     # without it, your Copilot settings decide
+args: [--deny-tool=shell(git push)]          # more options of the Copilot CLI for the tickets
+main_args: [--reasoning-effort, medium]      # the same for `main`
+
+repositories:
+  "web":
+    setup: npm ci
+    check: npm test
+    publish: git push && npm run deploy
 ```
 
-The list beside the main agent shows all tickets that are not `done` or `dropped`. The states are your choice. A state with `you` or `wait`, for example `waiting for you`, is yellow and at the top. Words such as `building`, `checking` and `publishing` have their own colors. Brigade does not write these files, so describe your way of working in `TEAM.md`. For example:
+- The commands run with `sh` in the folder of the repository or of its checkout. They must end by themselves and give an exit code. `check` can take one hour and `publish` six hours.
+- Files that Git ignores, such as `.env`, are not in a new checkout. Copy them in `setup`, for example `cp ../../../web/.env . && npm ci`. A checkout is in `.brigade/worktrees/<ticket>/`.
+- `publish` can run again after a restart. It must do no harm if everything is published already.
+- A change counts from the next start of a ticket.
+
+## Rules
+
+`.brigade/RULES.md` is for everything that each agent must know. Each session reads it at its start. Write facts and limits, in normal sentences:
 
 ```markdown
-- `main` writes a ticket for each request, with the exact words of the user, and tells the user its number.
-- The agent that starts a step changes `state` and `agent`.
-- At most two tickets are in work at the same time.
+- The test database is shared. Run its tests with `brigade lock database -- npm run test:db`.
+- Before a change on the live server, make a backup of its data and try to restore it.
+- Texts for users are in English and Spanish.
+- After a web feature, add a draft ticket for the same feature in `ios`.
 ```
+
+`brigade lock <name> -- <command>` is for things that only one agent can use at a time: a test database, a port, a simulator, a server. The others wait. You choose the name.
+
+A rule is only text, so an agent can forget it. What must always be true belongs into `check`.
+
+Commit `settings.yml` and `RULES.md` with your project if you want. Brigade writes a `.gitignore` for the other files.
 
 ## Commands
 
-You and the agents use the same commands.
+You, `main` and your scripts use the same commands:
 
 | Command | Result |
 | --- | --- |
-| `brigade` | Opens the team |
-| `brigade init` | Creates the team files, and starts nothing |
-| `brigade list` | Shows each agent, what it does, its work now, the open tickets, and the credits of the team |
-| `brigade start web-dev "..."` | Opens a window for an agent and gives it work |
-| `brigade send web-dev "..."` | Sends a message. `brigade send user "..."` shows you a notification |
-| `brigade read web-dev` | Shows the screen of an agent |
-| `brigade stop web-dev` | Closes an agent. `brigade stop --all` closes the team |
-| `brigade log` | Shows the last 20 messages. `-n 50` shows more |
+| `brigade` | Opens the queue |
+| `brigade up` | Starts the queue without showing it, for example after the start of a server |
+| `brigade init` | Writes the files, and starts nothing |
+| `brigade add "..."` | A new ticket. The first line is its title. `-` reads it from standard input. Options: `--in <folder>`, `--after 3,4`, `--first`, `--draft`, `--no-checkout`, `--model` |
+| `brigade list` | Everything in the queue, as text. `--all` shows all results |
+| `brigade show 14` | One ticket, with its checkout and its credits |
+| `brigade answer 14 "..."` | Answers a question. Without a text, it accepts the recommendation |
+| `brigade tell 14 "..."` | Says something to the agent of a ticket, also while it works |
+| `brigade ready 14` | Starts a draft, or continues a ticket after `hold` |
+| `brigade hold 14` | Stops a ticket for now. Its work stays |
+| `brigade drop 14` | Takes a ticket out. Its commits stay on their branch |
+| `brigade stop` | Closes everything. Open tickets continue at the next start |
+| `brigade log` | What happened, with the time. `-n 100` shows more |
 
-`brigade send --no-answer` is for a message such as "wait until I confirm". Without this option, the sender gets a note if the agent stops and does not answer.
+The agents have four more: `brigade done`, `brigade ask`, `brigade wait` and `brigade lock`. `brigade <command> --help` explains each one.
 
-`brigade start` has three options:
+## What it costs
 
-- `--model <name>` uses another model for this work.
-- `--at <branch or commit>` starts the checkout there. QA uses it to check the exact change in a clean folder.
-- `--continue` opens the last conversation and checkout of the agent again.
+Each session uses the AI credits (AIC) of your Copilot plan. The list shows them for each ticket, and the total of the workspace in its first line. The total contains `main` and everything that is closed.
 
-## What Brigade does for the team
+**Brigade costs more than one session for a short list.** In January 2027 we gave the same eight small wishes for a shop server to one Copilot session and to Brigade 0.6.0, with the automatic model selection and a medium effort. Nobody answered questions. One wish needed a service that was down for 15 minutes, and two wishes came after 4 and 10 minutes. 17 hidden tests checked the result. The rule was set before: Brigade is worth it if more wishes are correct without help, for at most 1.5 times the credits.
 
-- **It types messages into the terminal of an agent.** A busy agent reads a message during its work. If you type there, the message waits until your input line is free.
-- **It tells the team about silence.** If an agent does not answer its work or a message and does nothing for 20 seconds, the sender gets a note with the end of its screen. So a lost connection does not stay hidden.
-- **It keeps the work.** When an agent stops, its commits stay on its branch. Brigade removes a checkout only if it has no uncommitted files, and a branch only if it is merged or has no commits of its own. Files that Git ignores, such as `.env`, go with the checkout.
-- **It gives each agent the rules as a part of its session.** They stay there when a long conversation is shortened.
-
-Brigade does not block anything: no required checks, no limits for files, and no credit limit. A rule is only text, so an agent can forget it or misunderstand it.
-
-## What a team costs
-
-Every session uses your Copilot plan. The list shows the total of the team in the line `Agents`, in AI credits (AIC). It contains all sessions since the first day of the team, also those that are closed. Below it, each agent has its own total. `brigade list` shows the same numbers, and the credits of each open session. There are no numbers for tickets, because one session can work on several tickets.
-
-A team costs more than one agent. We measured it two times, with the automatic model selection of Copilot. In both measurements, one session and the team got the same order, and the same hidden tests checked the results.
-
-**A small task:** one feature for a website and an iOS library. All results passed all tests.
-
-| | Runs | AI credits | Time |
+| | Runs | AI credits | Result |
 | --- | --- | --- | --- |
-| One Copilot session | 3 | 8 to 12 | 1 to 2 minutes |
-| A team with a developer and a QA agent for each repository | 3 | 26 to 28 | 3 to 4 minutes |
+| One Copilot session | 1 | 39 | 8 of 8 wishes after 17 minutes, 16 of 17 tests |
+| Brigade | 1, stopped after 3 minutes | 69 | 5 wishes merged, 1 waiting for the service, 2 not given yet |
 
-In three earlier trials, Copilot selected stronger models for some agents, and the team needed 55 to 90 AI credits for the same feature.
+So Brigade was not worth it for this list. We stopped because the limit for our tests was reached. 43 of the 69 credits went to one cause. With the automatic selection, Copilot can review the end of a turn with a second model. This model took "the tickets are in the queue" and "this ticket waits" for "not complete", and a strong model started again. Now each text says that this is a good end. We did not measure the full list again. The review is a part of the automatic selection, so it should not happen if you select a `model`.
 
-**A larger task (January 2027, Brigade 0.5.0):** six connected parts of the server of a shop, with a written specification: reservations, invoices, reports, an import command, web pages, and access keys. The result has about 1,400 lines with its tests. All results passed all 112 tests, which nobody had seen.
+In a first trial with a small command line tool, `main` wrote six tickets, and we removed two of them to save credits. Brigade finished the other four without help, although a service was down for some minutes and we stopped one session in the middle. This used 138 credits, with stronger models and a high effort.
 
-| | Runs | AI credits | Time |
-| --- | --- | --- | --- |
-| One Copilot session | 3 | 54 to 61 | 4 to 5 minutes |
-| The team that Brigade recommended: three developers and QA | 1 | 549 | 17 minutes |
+**Why one agent for each ticket?** Version 0.5 used a team for one task. For six connected parts of a shop server, about 1,400 lines, one session needed 54 to 61 credits and 4 to 5 minutes (3 runs). A team of three developers and QA needed 549 credits and 17 minutes (1 run). All results passed all 112 hidden tests.
 
-There is only one run of the team, because it was so expensive. Its numbers can be different in another run: Copilot selected a strong model for one developer, and this model caused 70 % of the cost. But the reasons for the long time do not depend on the model:
+We have no measurement yet for long lists, large tasks in steps, or work over several days.
 
-- Each developer read the full specification and agreed the interfaces with the others. So each one needed about as many steps as the one session needed for everything.
-- QA sent the work back two times. It found one real mistake, which only the team had made, and several extreme cases that no customer has.
+To keep the cost low:
 
-We expect that several developers help if each part is a large task by itself, or if the work has long waiting times. We did not measure this.
+- Let small wishes be one ticket. `main` does this by itself.
+- Use `brigade add` for a clear wish. Then `main` costs nothing.
+- Set a `model` or a lower effort in `args` for simple work.
+- Start a new conversation in `main` from time to time: answer "no" when `brigade` asks if you want to continue. The tickets keep everything that is important.
 
-**To keep the cost low,** use one agent for one task, or name a small team yourself: *"One developer, no QA."* Brigade can recommend more developers than the work needs. Set a `model` for each agent. A new session sends 25,000 to 40,000 tokens before its first step, so the model matters for small steps too. When the context window of a session is full, Copilot removes old parts and saves the conversation again, which costs much more than a normal step. For a large review, `--context long_context` can be cheaper if your model has the same price for both windows. `/model` in Copilot shows the prices.
+## Use it on a server
 
-## Use a team on a server
-
-The team continues after you close your terminal. So a virtual machine or a server is a good place for it: your laptop can sleep, you can also open the team from your phone, and the agents cannot reach the files on your laptop.
+The queue continues after you close your terminal. So a virtual machine or a server is a good place for it: your laptop can sleep, you can answer a question from your phone, and the agents cannot reach the files on your laptop.
 
 ```sh
 ssh -t my-server 'cd work && bash -lc brigade'
 ```
 
-A message for you then becomes a notification of your own terminal. This works in terminals that know the sequence OSC 9, for example iTerm2, Ghostty and WezTerm.
+To continue after a restart of the server, run `brigade up` at its start, for example with cron:
+
+```text
+@reboot cd $HOME/work && bash -lc 'brigade up'
+```
+
+A notification then comes through your own terminal. This works in terminals that know the sequence OSC 9, for example iTerm2, Ghostty and WezTerm, while you are connected.
+
+## Change from version 0.5
+
+Version 0.5 was a different tool: it had a team with roles, and the agents sent messages to each other. Now each ticket has one agent, and the program does the work of the team leader that needs no judgment.
+
+Finish the work of the old team, close it with `brigade stop --all`, and update. The next `brigade` moves `TEAM.md`, the agents and the messages to `.brigade/old`. Your tickets stay. Those that were not complete become drafts, so nothing starts alone. Copy the rules that are still true to `RULES.md`. The old version is still available: [v0.5.0](https://github.com/alejo-valencia/brigade/tree/v0.5.0).
 
 ## Requirements and limits
 
 - macOS 11 or newer, or Linux, with Git, tmux 3.4 or newer, and the GitHub Copilot CLI. Sign in with `copilot login`.
 - Tested with Copilot CLI 1.0.129 and tmux 3.4, 3.5a and 3.8.
-- Brigade answers Copilot's question "Do you trust the files in this folder?" for the agents that it starts. You answer it for the main agent.
-- Copilot's command sandbox must be off, which is its default. With the sandbox, agents cannot use Brigade. Then they see `Operation not permitted`.
-- An earlier version enforced tests, QA, scopes and credit limits in code. It is still available as the tag [`strict-version`](https://github.com/alejo-valencia/brigade/tree/strict-version).
+- The agents work with `--allow-all`. Brigade also answers the question "Do you trust the files in this folder?" for them. You answer it one time for `main`.
+- Copilot's command sandbox must be off, which is its default. With the sandbox, agents cannot use Brigade.
+- Nobody reads the changes before the merge. If a change needs your eyes, say it in the ticket or in a rule: then the agent asks you before it finishes.
+- A merge goes into the branch that was open in your repository at the start of the ticket. Brigade creates no pull requests. A rule can tell the agents to open one and to work with it.
+- A queue works on one computer.
 
 ## Work on Brigade
 

@@ -71,7 +71,10 @@ fn ticket(card: &Card, room: usize, width: usize) -> Vec<Line> {
     } else {
         first.right(right, width)
     }];
-    lines.extend(title.map(|l| indent().bold(l)));
+    lines.extend(title.map(|l| match card.section {
+        Section::Done => indent().text(l),
+        _ => indent().bold(l),
+    }));
     if rows == 0 || short {
         return lines;
     }

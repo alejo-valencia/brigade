@@ -1,6 +1,6 @@
 # The file for Homebrew. The release workflow fills in the version and the checksums.
 class Brigade < Formula
-  desc "Runs a team of GitHub Copilot agents side by side in your terminal"
+  desc "Queue for GitHub Copilot that works on your list of tickets"
   homepage "https://github.com/alejo-valencia/brigade"
   license any_of: ["MIT", "Apache-2.0"]
 
@@ -42,6 +42,6 @@ class Brigade < Formula
   test do
     assert_match version.to_s, shell_output("#{bin}/brigade --version")
     system bin/"brigade", "init"
-    assert_path_exists testpath/".brigade/TEAM.md"
+    assert_path_exists testpath/".brigade/settings.yml"
   end
 end

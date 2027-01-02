@@ -5,12 +5,13 @@
   </picture>
 </p>
 
-<h3 align="center">Give it a task. It builds the team.</h3>
+<h3 align="center">Write your list. Come back to finished work.</h3>
 
 <p align="center">
-  Brigade runs a team of GitHub Copilot agents side by side in your terminal.
-  It recommends who should do the work, asks you, and leads the team.
-  You see each agent, and you can talk to it at any time.
+  Brigade is a queue for GitHub Copilot in your terminal.
+  Each ticket gets its own agent and its own branch, and only tested work is merged.
+  If something is blocked, Brigade waits and continues alone.
+  You answer only what only you can decide.
 </p>
 
 <p align="center">
@@ -24,12 +25,12 @@
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/screen.png">
     <source media="(max-width: 640px)" srcset="docs/assets/demo-phone.gif">
-    <img src="docs/assets/demo.gif" alt="A recording of Brigade. A person asks for a login and a stock page. Brigade recommends a team and asks about the roles and the developers. Two developers work at the same time and send messages. Then QA and a reviewer check the work, and Brigade merges it and reports the result.">
+    <img src="docs/assets/demo.gif" alt="A recording of Brigade. A person wants a login, a page for the staff, and old orders deleted. Brigade writes three tickets. Two agents work at the same time, and one result is complete. The third agent asks before it deletes data. The person accepts its recommendation, and the work continues.">
   </picture>
 </p>
 
 <p align="center">
-  <sub>A real session, shortened from 4 minutes: two features, two developers, QA and a reviewer, 66 AI credits.</sub>
+  <sub>The first two minutes of a real session, shortened. This shop has the rule "Ask me before you delete data of customers".</sub>
 </p>
 
 ## Install
@@ -48,80 +49,90 @@ brigade
 ```
 
 > [!WARNING]
-> The agents work **without asking for permission**. They can do everything that you can do on this computer, and a rule is only text. Use Brigade with repositories that you trust, or give it [its own virtual machine](docs/guide.md#use-a-team-on-a-server).
+> The agents work **without asking for permission**. They can do everything that you can do on this computer, and nobody reads a change before the merge. Use Brigade with repositories that you trust, or give it [its own virtual machine](docs/guide.md#use-it-on-a-server).
 
 ## How it works
 
-1. **You write the task.** One sentence is enough, and it can contain several things.
-2. **Brigade recommends a team, and you decide.** Which roles, how many developers, which branches. A small task gets one developer. A risky task gets a planner, QA or a reviewer.
-3. **The agents do the work.** Each developer has its own branch and its own folder, so several agents can work at the same time, and nobody overwrites the files of another one. They send messages to each other.
-4. **You get one result.** It says what changed, who checked it, and what nobody checked.
+1. **You write a list.** One wish or twenty, in any form. Brigade makes tickets from it, and you can leave.
+2. **Each ticket gets one agent.** It plans, builds and tests alone, in its own branch and folder. Three tickets run at the same time. A large task becomes steps, and each step gets a fresh agent.
+3. **Brigade merges what passes your tests.** It runs them on top of the newest state of your branch. If they fail, the agent gets the output and corrects it.
+4. **You answer the questions, when you have time.** All of them are in one place, each with a recommendation. The other tickets continue.
 
 <p align="center">
-  <img src="docs/assets/ask.png" width="452" alt="Brigade asks about the team. Developer, QA and reviewer are selected. The planner is not selected.">&nbsp;&nbsp;
-  <img src="docs/assets/team.png" width="338" alt="The list of the team. Two developers work on two tickets. Each agent shows its work and its AI credits, and below are the last messages.">
+  <img src="docs/assets/question.png" width="540" alt="The page of a ticket. The agent asks if it may delete old orders, and recommends a backup first. Enter accepts the recommendation.">&nbsp;&nbsp;
+  <img src="docs/assets/list.png" width="218" alt="The list. One ticket needs the user, one works, and one is done. Each one shows its AI credits.">
 </p>
 
 ## Why Brigade
 
-- **No agent is hidden.** Each one is a normal Copilot session in its own tmux window. Open it, read it, type in it, or stop it.
-- **You make the important decisions.** Brigade asks about the team and about what is not clear. It does not ask about each command, and it starts tiny changes immediately.
-- **The rules are yours.** They are Markdown files in your project. Read them, change them, and commit them.
-- **You see the cost.** The list always shows the AI credits of the team and of each agent.
-- **The team continues without you.** Close the terminal and come back later. On a server, your laptop can sleep, and you can open the team from your phone.
-- **It is small.** One program with about 3,000 lines of Rust. No background service, no database, no extra account.
+Agents are fast. But work stops when nobody is there: at a question, a lost connection, a rate limit, or a server that is down. Brigade takes care of this time.
+
+- **A blocked ticket continues alone.** The agent says how to see that the server is back. Brigade looks again and again, without AI credits, and then wakes the agent up.
+- **A question blocks only its own ticket.** It costs nothing until you answer, and then the agent still knows everything.
+- **Nothing is lost.** After a crash or a restart, each ticket continues where it was.
+- **Nothing is merged before your tests pass.** Merges happen one after the other, and your open files are never overwritten.
+- **Agents do not disturb each other.** With `brigade lock`, only one of them at a time uses the test database.
+- **You see the cost, and you limit it.** Each ticket shows its AI credits. At your limit, Brigade asks you.
+- **Nothing is hidden.** Each agent is a normal Copilot session in a tmux window. Open it, read it, or type in it.
+- **It is small.** One program with about 4,400 lines of Rust. No background service, no database, no extra account.
 
 ## Make it yours
 
-Brigade creates a folder with the name `.brigade`. `TEAM.md` has the rules for everybody, in plain sentences:
+Brigade finds your repositories and your test commands, and writes them into `.brigade/settings.yml`:
 
-```markdown
-- A reviewer reads each change of the payment code. Do not ask me about this.
-- After a web feature merges, build the same feature for iOS.
-- Do not push, unless I asked for it.
+```yaml
+agents: 3        # tickets at the same time
+limit: 200       # AI credits for one ticket, before Brigade asks you
+
+repositories:
+  "web":
+    setup: npm ci
+    check: npm test
+    publish: git push
 ```
 
-Each agent is one file. To add an agent, add a file, or ask Brigade to write it:
+`.brigade/RULES.md` is for what each agent must know, in normal sentences:
 
 ```markdown
----
-does: Builds and corrects the iOS app
-folder: ios
-worktree: true
-model: gpt-6.2-sol
----
-Use SwiftUI. Run the tests with `swift test`.
+- The test database is shared. Run its tests with `brigade lock database -- npm run test:db`.
+- Ask me before you change how customers pay.
 ```
 
-The [guide](docs/guide.md) explains all settings, tickets, commands and keys.
+The [guide](docs/guide.md) explains all settings, commands and keys.
 
 ## When to use it
 
-**Start with one Copilot session.** Today's models do a lot of work alone, and a team costs more. We measured it. All results passed the same hidden tests:
+**For one task or a short list, use one Copilot session.** It is cheaper. We measured it with eight small wishes for a shop server. One of them needed a service that was down for 15 minutes, and two came later:
 
-| Task | One Copilot session | Brigade team |
-| --- | --- | --- |
-| Small: one feature for a website and an iOS library | 8 to 12 AI credits, 1 to 2 minutes (3 runs) | 26 to 28 AI credits, 3 to 4 minutes (3 runs) |
-| Larger: six connected parts of a shop server, about 1,400 lines | 54 to 61 AI credits, 4 to 5 minutes (3 runs) | 549 AI credits, 17 minutes (1 run) |
+| | Wishes complete | Hidden tests | AI credits | Time |
+| --- | --- | --- | --- | --- |
+| One Copilot session | 8 of 8 | 16 of 17 | 39 | 17 minutes |
+| Brigade, stopped at our limit | 5 of 8 | not comparable | 69 | 3 minutes |
 
-So a team does not make one task of this size faster, cheaper or better. Use Brigade for other reasons:
+Most of the difference came from one problem: a reviewer in Copilot took "this ticket waits" for "not complete", and started an expensive model. We changed the texts for this, but we did not measure the full list again. [All numbers](docs/guide.md#what-it-costs)
 
-- **You have a list of work, and not one task.** You give tasks at any time, and you see the state of each one.
-- **You want to see and steer each agent,** and not only the final result.
-- **You want a second agent to check risky changes,** or one change has consequences for other repositories.
-- **The work must continue without you,** for example on a server.
+Brigade is for work that one session does not do well:
 
-[More about the numbers, and how to keep the cost low](docs/guide.md#what-a-team-costs)
+- **Your list grows over days,** in one or several repositories, and you want to see the state of everything.
+- **You are away,** and the work must not stop at the first question, lost connection or restart.
+- **Large tasks** that do not fit into one conversation.
+- **A server** where the work continues while your laptop sleeps.
+
+These are the reasons why we built it. We have no measurement for them yet.
 
 ## Questions
 
-**Why not subagents?** Subagents are good for short side jobs inside one session. Use Brigade if you want to see and steer each agent: each one has its own terminal, its own model and its own branch.
+**Does another agent check the work?** No. In our measurements, more agents for one task made it slower and more expensive, and not better. Your tests decide what is merged. If you want to see a change first, write it in the ticket.
 
-**Which agents can I use?** Only the GitHub Copilot CLI now. Each agent can use a different model.
+**Why not `/delegate` or the coding agent on GitHub?** They are good if everything that the work needs is on GitHub. Brigade works on your own computer or server, with your tools, your databases and your network.
 
-**What does it cost?** Brigade is free and open source. Each agent uses the AI credits of your Copilot plan.
+**Which agents can I use?** Only the GitHub Copilot CLI now. Each ticket can use a different model.
 
-**How do I leave and come back?** Press <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>d</kbd>. The team continues. Run `brigade` again to come back.
+**What does it cost?** Brigade is free and open source. The agents use the AI credits of your Copilot plan.
+
+**How do I leave and come back?** Press <kbd>ctrl</kbd>+<kbd>b</kbd> and then <kbd>d</kbd>. The work continues. Run `brigade` again to come back.
+
+**I used version 0.5 with a team. What now?** This version is different. [Your tickets stay, and the guide shows how to change](docs/guide.md#change-from-version-05).
 
 ## Help and development
 

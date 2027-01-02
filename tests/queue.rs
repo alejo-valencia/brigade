@@ -347,11 +347,12 @@ fn a_failed_publish_goes_to_the_agent_and_the_others_wait() {
 #[test]
 fn work_continues_after_a_crash_and_after_a_restart() {
     let s = queue();
-    let go = s.root.join("go");
-    let work = format!("Build\nDO: echo half > a.txt\nDO: touch {0}.1\nDO: until [ -f {0} ]; do sleep 0.1; done\nWHEN Your session ended before => cat a.txt; git add .; git commit -qm A; brigade done Ready", go.display());
+    // Without this file, the robot has nothing to do any more. It goes away with the test.
+    let works = s.root.join("works");
+    let work = format!("Build\nDO: echo half > a.txt\nDO: touch {0}\nDO: while [ -f {0} ]; do sleep 0.1; done\nWHEN Your session ended before => cat a.txt; git add .; git commit -qm A; brigade done Ready", works.display());
     s.add("web", &work, &[]);
     s.ok("user", &["up"]);
-    s.until("work", || s.root.join("go.1").exists());
+    s.until("work", || works.exists());
     // The list does not remind a busy agent.
     s.tmux(&["kill-pane", "-t", &s.pane("001")]);
     s.until_is("1", "done");
@@ -359,9 +360,9 @@ fn work_continues_after_a_crash_and_after_a_restart() {
     let conversations = s.conversations("001");
     assert!(conversations.len() == 2 && conversations[0] == conversations[1]);
 
-    fs::remove_file(s.root.join("go.1")).unwrap();
+    fs::remove_file(&works).unwrap();
     s.add("ios", &work, &[]);
-    s.until("more work", || s.root.join("go.1").exists());
+    s.until("more work", || works.exists());
     let said = s.ok("user", &["stop"]);
     assert!(said.contains("continue at the next start"), "{said}");
     assert_eq!(s.open_windows(), [""; 0]);

@@ -54,7 +54,7 @@ brigade
 
 1. **You write the task.** One sentence is enough, and it can contain several things.
 2. **Brigade recommends a team, and you decide.** Which roles, how many developers, which branches. A small task gets one developer. A risky task gets a planner, QA or a reviewer.
-3. **The agents work at the same time.** Each developer has its own branch and its own folder, so nobody overwrites the files of another agent. They send messages to each other.
+3. **The agents do the work.** Each developer has its own branch and its own folder, so several agents can work at the same time, and nobody overwrites the files of another one. They send messages to each other.
 4. **You get one result.** It says what changed, who checked it, and what nobody checked.
 
 <p align="center">
@@ -97,15 +97,21 @@ The [guide](docs/guide.md) explains all settings, tickets, commands and keys.
 
 ## When to use it
 
-A team costs more than one agent, so do not use it for everything.
+**Start with one Copilot session.** Today's models do a lot of work alone, and a team costs more. We measured it. All results passed the same hidden tests:
 
-| One Copilot session is better for | Brigade is better for |
-| --- | --- |
-| A small and clear change | Work with parts that can run at the same time |
-| The lowest cost | Changes that a second agent must check |
-| A quick question about your code | A change that has consequences for other repositories |
+| Task | One Copilot session | Brigade team |
+| --- | --- | --- |
+| Small: one feature for a website and an iOS library | 8 to 12 AI credits, 1 to 2 minutes (3 runs) | 26 to 28 AI credits, 3 to 4 minutes (3 runs) |
+| Larger: six connected parts of a shop server, about 1,400 lines | 54 to 61 AI credits, 4 to 5 minutes (3 runs) | 549 AI credits, 17 minutes (1 run) |
 
-We measured it with one small feature, three times each. All results passed the same hidden tests. One session needed 8 to 12 AI credits and 1 to 2 minutes. A team with QA needed 26 to 28 AI credits and 3 to 4 minutes. [More about the cost](docs/guide.md#what-a-team-costs)
+So a team does not make one task of this size faster, cheaper or better. Use Brigade for other reasons:
+
+- **You have a list of work, and not one task.** You give tasks at any time, and you see the state of each one.
+- **You want to see and steer each agent,** and not only the final result.
+- **You want a second agent to check risky changes,** or one change has consequences for other repositories.
+- **The work must continue without you,** for example on a server.
+
+[More about the numbers, and how to keep the cost low](docs/guide.md#what-a-team-costs)
 
 ## Questions
 

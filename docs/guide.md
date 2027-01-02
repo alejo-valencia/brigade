@@ -183,16 +183,32 @@ Brigade does not block anything: no required checks, no limits for files, and no
 
 Every session uses your Copilot plan. The list shows the total of the team in the line `Agents`, in AI credits (AIC). It contains all sessions since the first day of the team, also those that are closed. Below it, each agent has its own total. `brigade list` shows the same numbers, and the credits of each open session. There are no numbers for tickets, because one session can work on several tickets.
 
-A team costs more than one agent. We gave the same small feature for a website and an iOS library to both, three times each, with Copilot's automatic model selection. All results passed the same hidden tests:
+A team costs more than one agent. We measured it two times, with the automatic model selection of Copilot. In both measurements, one session and the team got the same order, and the same hidden tests checked the results.
 
-| | AI credits | Time |
-| --- | --- | --- |
-| One normal Copilot session | 8 to 12 | 1 to 2 minutes |
-| A Brigade team with a developer and a QA agent for each repository | 26 to 28 | 3 to 4 minutes |
+**A small task:** one feature for a website and an iOS library. All results passed all tests.
 
-The cost depends on the models. In three earlier trials, Copilot selected stronger models for some agents, and the team needed 55 to 90 AI credits for the same feature.
+| | Runs | AI credits | Time |
+| --- | --- | --- | --- |
+| One Copilot session | 3 | 8 to 12 | 1 to 2 minutes |
+| A team with a developer and a QA agent for each repository | 3 | 26 to 28 | 3 to 4 minutes |
 
-**To keep the cost low,** use one agent for small work, and set a `model` for each agent. A new session sends 25,000 to 40,000 tokens before its first step, so the model matters for small steps too. When the context window of a session is full, Copilot removes old parts and saves the conversation again, which costs much more than a normal step. For a large review, `--context long_context` can be cheaper if your model has the same price for both windows. `/model` in Copilot shows the prices.
+In three earlier trials, Copilot selected stronger models for some agents, and the team needed 55 to 90 AI credits for the same feature.
+
+**A larger task (January 2027, Brigade 0.5.0):** six connected parts of the server of a shop, with a written specification: reservations, invoices, reports, an import command, web pages, and access keys. The result has about 1,400 lines with its tests. All results passed all 112 tests, which nobody had seen.
+
+| | Runs | AI credits | Time |
+| --- | --- | --- | --- |
+| One Copilot session | 3 | 54 to 61 | 4 to 5 minutes |
+| The team that Brigade recommended: three developers and QA | 1 | 549 | 17 minutes |
+
+There is only one run of the team, because it was so expensive. Its numbers can be different in another run: Copilot selected a strong model for one developer, and this model caused 70 % of the cost. But the reasons for the long time do not depend on the model:
+
+- Each developer read the full specification and agreed the interfaces with the others. So each one needed about as many steps as the one session needed for everything.
+- QA sent the work back two times. It found one real mistake, which only the team had made, and several extreme cases that no customer has.
+
+We expect that several developers help if each part is a large task by itself, or if the work has long waiting times. We did not measure this.
+
+**To keep the cost low,** use one agent for one task, or name a small team yourself: *"One developer, no QA."* Brigade can recommend more developers than the work needs. Set a `model` for each agent. A new session sends 25,000 to 40,000 tokens before its first step, so the model matters for small steps too. When the context window of a session is full, Copilot removes old parts and saves the conversation again, which costs much more than a normal step. For a large review, `--context long_context` can be cheaper if your model has the same price for both windows. `/model` in Copilot shows the prices.
 
 ## Use a team on a server
 

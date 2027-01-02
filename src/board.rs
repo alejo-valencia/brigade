@@ -115,7 +115,7 @@ fn card(seen: &Seen, all: &[Seen]) -> Option<Card> {
         }
         State::Publishing => (
             Section::Waiting,
-            "is merged, and publishes now".into(),
+            "is merged, and the publish command runs".into(),
             since(run.ended),
         ),
         State::Working | State::Ready => {

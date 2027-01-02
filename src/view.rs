@@ -31,10 +31,10 @@ fn header(name: &str, right: &str, width: usize) -> Line {
 /// How many lines a ticket gets for its title and for its text.
 fn space(section: Section, room: usize) -> (usize, usize) {
     match (section, room) {
-        (Section::Needs, 3) => (2, 6),
+        (Section::Needs, 3..) => (2, 6),
         (Section::Needs, 2) => (2, 3),
         (Section::Needs, 1) => (1, 1),
-        (_, 3) => (2, 2),
+        (_, 3..) => (2, 2),
         (_, 2) => (1, 1),
         _ => (1, 0),
     }
@@ -44,7 +44,10 @@ fn ticket(card: &Card, room: usize, width: usize) -> Vec<Line> {
     let place = card.number.chars().count() + 1;
     let inner = width.saturating_sub(place);
     let indent = || Line::default().text(" ".repeat(place));
+    // The next look is long, so it is in the text if there is a text.
+    let later = card.section == Section::Waiting && rows > 0;
     let mut facts = vec![card.time.clone()];
+    facts.retain(|_| !later);
     facts.extend((card.credits >= 0.05).then(|| aic(card.credits)));
     // The order of the queue is a fact about a ticket, and not a text.
     let short = card.section == Section::Next;
@@ -72,7 +75,12 @@ fn ticket(card: &Card, room: usize, width: usize) -> Vec<Line> {
     if rows == 0 || short {
         return lines;
     }
-    let text = wrap(&card.text, inner, rows).into_iter();
+    let text = match card.time.as_str() {
+        // The start of a text is always visible.
+        time if later && !time.is_empty() => format!("{time}: {}", card.text),
+        _ => card.text.clone(),
+    };
+    let text = wrap(&text, inner, rows).into_iter();
     lines.extend(text.map(|l| match card.section {
         Section::Needs => indent().text(l),
         _ => indent().dim(l),
@@ -83,7 +91,7 @@ fn ticket(card: &Card, room: usize, width: usize) -> Vec<Line> {
     }
     lines
 }
-/// The list in one of four forms, from 3 (much space) to 0 (the shortest one).
+/// The list in one of five forms, from 4 (much space) to 0 (the shortest one).
 fn blocks(board: &Board, room: usize, width: usize) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
     let gap = |blocks: &mut Vec<Block>| blocks.push((None, vec![Line::default()]));
@@ -118,12 +126,12 @@ fn blocks(board: &Board, room: usize, width: usize) -> Vec<Block> {
         blocks.push((None, vec![header(section.title(), &right, width)]));
         // Old results are not important, and the header has their number.
         let most = match section {
-            Section::Done => [0, 3, 5, 8][room],
+            Section::Done => [0, 3, 5, 5, 8][room],
             _ => usize::MAX,
         };
         let cards = board.cards.iter().filter(|c| c.section == section);
         for card in cards.take(most) {
-            if room == 3 {
+            if room == 4 {
                 gap(&mut blocks);
             }
             blocks.push((Some(card.number.clone()), ticket(card, room, width)));
@@ -133,7 +141,7 @@ fn blocks(board: &Board, room: usize, width: usize) -> Vec<Block> {
         let text = [
             "No tickets yet.",
             "",
-            "Say what you want at the left, one thing or a long list. Each thing becomes a ticket here, and the work starts.",
+            "Write to main what you want: one thing or a long list. It becomes tickets here, and the work starts.",
         ];
         let lines = text.iter().flat_map(|t| match wrap(t, width, 6) {
             empty if empty.is_empty() => vec![String::new()],
@@ -177,7 +185,7 @@ impl View {
             }
             lines
         };
-        let mut forms = (0..=3).rev().map(lines);
+        let mut forms = (0..=4).rev().map(lines);
         let form = forms.find(|lines| lines.len() <= space);
         let mut lines = form.unwrap_or_else(|| lines(0));
         self.items = lines.iter().filter_map(|l| l.0.clone()).collect();
@@ -318,10 +326,10 @@ mod tests {
                 _ => String::new(),
             },
             recommend: asks.then(|| "The currency of the phone".into()),
-            time: if section == Section::Working {
-                "12m".into()
-            } else {
-                String::new()
+            time: match section {
+                Section::Working => "12m".into(),
+                Section::Waiting => "next look 10:45".into(),
+                _ => String::new(),
             },
             credits: 8.0,
         }
@@ -379,7 +387,7 @@ mod tests {
             "     Which currency must the settings show?\n     Recommended: The currency of the phone\n",
             "─ 2 of 3\n",
             "12m  8.0 AIC\n",
-            "     GitHub billing is locked\n",
+            "     next look 10:45: GitHub billing is locked\n",
             "after 003\n",
             "     The total of May is correct\n",
             " click open   ctrl+b → use keys",
@@ -391,7 +399,7 @@ mod tests {
     #[test]
     fn a_new_workspace_says_what_to_do() {
         let screen = text(&view().draw(&Board::default(), 56, 20));
-        assert!(screen.contains("Say what you want at the left"), "{screen}");
+        assert!(screen.contains("Write to main what you want"), "{screen}");
         assert!(!screen.contains("click"), "{screen}");
     }
 

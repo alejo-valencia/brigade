@@ -132,9 +132,8 @@ fn a_list_of_tickets_is_done_and_merged_without_help() {
     // The files of the user's folder are up to date, and nothing else is left.
     assert_eq!(s.file("web/stops.txt"), "north\n");
     s.until("end of the checkouts", || {
-        names(&s.root.join(".brigade/worktrees")).is_empty()
+        names(&s.root.join(".brigade/worktrees")).is_empty() && s.branches("web") == ["main"]
     });
-    assert_eq!(s.branches("web"), ["main"]);
     assert_eq!(s.git("web", &["status", "--porcelain"]), "");
     // The agent knows its ticket, its place, and the result of the ticket before it.
     let heard = s.heard("003");

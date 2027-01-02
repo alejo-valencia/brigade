@@ -148,3 +148,11 @@ These facts are true for Copilot CLI 1.0.129 and tmux 3.4 to 3.8. If a new versi
 `cargo test --test copilot -- --ignored` starts the real Copilot CLI with a small model on your computer. It needs no account and no credits. It checks the facts in the table above that matter most: the rules in the system prompt, a message to a busy session, a message that ends with a file name, the trust question, a question form that nobody answers, and a continued conversation.
 
 These tests do not show if real models follow the default rules. If you change a file in `src/templates/`, try it with real models before you publish it.
+
+## Publish a version
+
+1. Raise `version` in `Cargo.toml`, run `cargo build`, and push to `next`. When CI passes, push the same commit to `main`.
+2. Describe what is new in the message of a tag, and push it: `git tag -a v0.6.0` and `git push origin v0.6.0`. The workflow `release.yml` builds and tests the program on four types of computers. Then it creates the release, with the checksums and the file for Homebrew (from `packaging/brigade.rb`).
+3. Run `gh workflow run formula.yml --repo alejo-valencia/homebrew-tap`. It tests the installation on a Mac and on Linux, and publishes the new file. Without this step, it does this itself within one day.
+
+A manual run of `release.yml` builds and tests the programs, and publishes nothing.

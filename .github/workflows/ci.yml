@@ -42,21 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install tmux from Ubuntu
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -qy tmux && tmux -V
-      - name: Install tmux for macOS
-        if: runner.os == 'macOS'
-        # The official build. Homebrew has no ready package for Intel Macs and compiles it very long.
-        run: |
-          case "$(uname -m)" in
-            arm64) sum=548ea629c0439c44d8fdae413af509aa26e1ede9fc579fd9bdd731ef7d918aa9 ;;
-            *) sum=d672f75b75151c27554ba0bd2ed18077db3d4117546381ec38ae5e669b2a2aba ;;
-          esac
-          curl -fsSL -o tmux.tar.gz "https://github.com/tmux/tmux-builds/releases/download/v3.8a/tmux-3.8a-macos-$(uname -m).tar.gz"
-          echo "$sum  tmux.tar.gz" | shasum -a 256 -c -
-          mkdir -p "$RUNNER_TEMP/tmux" && tar -xzf tmux.tar.gz -C "$RUNNER_TEMP/tmux" && rm tmux.tar.gz
-          dirname "$(find "$RUNNER_TEMP/tmux" -name tmux -type f)" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/tmux
       - name: Lint all targets
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Run a team of robots in tmux
@@ -78,21 +64,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install tmux from Ubuntu
-        if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -qy tmux && tmux -V
-      - name: Install tmux for macOS
-        if: runner.os == 'macOS'
-        # The official build. Homebrew has no ready package for Intel Macs and compiles it very long.
-        run: |
-          case "$(uname -m)" in
-            arm64) sum=548ea629c0439c44d8fdae413af509aa26e1ede9fc579fd9bdd731ef7d918aa9 ;;
-            *) sum=d672f75b75151c27554ba0bd2ed18077db3d4117546381ec38ae5e669b2a2aba ;;
-          esac
-          curl -fsSL -o tmux.tar.gz "https://github.com/tmux/tmux-builds/releases/download/v3.8a/tmux-3.8a-macos-$(uname -m).tar.gz"
-          echo "$sum  tmux.tar.gz" | shasum -a 256 -c -
-          mkdir -p "$RUNNER_TEMP/tmux" && tar -xzf tmux.tar.gz -C "$RUNNER_TEMP/tmux" && rm tmux.tar.gz
-          dirname "$(find "$RUNNER_TEMP/tmux" -name tmux -type f)" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/tmux
       - name: Install the Copilot CLI
         run: |
           if [ "$RUNNER_OS" = macOS ]; then

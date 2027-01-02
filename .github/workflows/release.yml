@@ -1,0 +1,84 @@
+name: Release
+
+# A tag such as v0.5.0 publishes a version. Its message becomes the text of the release.
+# A manual run only builds and tests the programs.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      matrix:
+        include:
+          - { name: macos-arm64, os: macos-26, target: aarch64-apple-darwin }
+          - { name: macos-x86_64, os: macos-26-intel, target: x86_64-apple-darwin }
+          # These programs need no library of the system, so they run on each Linux.
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+      ARCHIVE: brigade-${{ matrix.name }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the tag with the version of the program
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: ./.github/actions/tmux
+      - run: rustup target add "$TARGET"
+      - name: Build the program, and run a team of robots with it
+        run: cargo test --locked --release --target "$TARGET"
+      - name: Pack the program
+        run: |
+          cp "target/$TARGET/release/brigade" .
+          ./brigade --version
+          tar -czf "$ARCHIVE" brigade LICENSE-MIT LICENSE-APACHE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: files
+          merge-multiple: true
+      - name: Write the checksums and the file for Homebrew
+        working-directory: files
+        run: |
+          sha256sum brigade-*.tar.gz | tee checksums.txt
+          sed "1d;s/@VERSION@/${GITHUB_REF_NAME#v}/" ../packaging/brigade.rb > brigade.rb
+          while read -r sum file; do
+            name=${file#brigade-}
+            sed -i "s/@${name%.tar.gz}@/$sum/" brigade.rb
+          done < checksums.txt
+          ! grep -n '@' brigade.rb
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The checkout has only the commit, and not the message of the tag.
+          git fetch -qf origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
+          gh release create "$GITHUB_REF_NAME" files/* --verify-tag --title "Brigade ${GITHUB_REF_NAME#v}" --notes-file notes.md

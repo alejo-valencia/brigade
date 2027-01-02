@@ -23,8 +23,10 @@ pub struct Settings {
     /// AI credits for one ticket. At this point, Brigade asks the user.
     pub limit: u32,
     pub model: Option<String>,
-    /// More options for the Copilot CLI.
+    /// More options of the Copilot CLI for the tickets.
     pub args: Vec<String>,
+    /// The same for the session that the user talks with.
+    pub main_args: Vec<String>,
     /// The key is the folder, from the folder that contains `.brigade`.
     repositories: BTreeMap<String, Option<Repository>>,
 }
@@ -35,6 +37,7 @@ impl Default for Settings {
             limit: 200,
             model: None,
             args: Vec::new(),
+            main_args: Vec::new(),
             repositories: BTreeMap::new(),
         }
     }
@@ -308,5 +311,7 @@ mod tests {
         assert!(error("agent: 2").contains("agent"));
         assert!(error("limit: 5").contains("30 or more"));
         assert!(Settings::parse("# nothing\n").is_ok());
+        let new = Settings::parse(&settings_file(&[]).unwrap()).unwrap();
+        assert_eq!(new.main_args, ["--reasoning-effort", "medium"]);
     }
 }

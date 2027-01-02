@@ -8,6 +8,8 @@ limit: 200
 # model: <name>
 # More options of the Copilot CLI for the tickets.
 # args: []
+# The same for the session that you talk with. It only writes tickets, so it needs less effort.
+main_args: [--reasoning-effort, medium]
 
 # Shell commands for each repository:
 #   setup     prepares a new checkout, for example its packages

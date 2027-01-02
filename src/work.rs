@@ -284,7 +284,10 @@ impl Project {
             .args(["--allow-all", "--session-id", &run.conversation])
             .arg("--usage-output-file")
             .arg(folder.join("usage.json"));
-        if !main {
+        let settings = self.settings()?;
+        if main {
+            copilot.args(settings.main_args);
+        } else {
             copilot
                 .env("BRIGADE_TICKET", name)
                 // A moving picture in the header would look like work.
@@ -294,7 +297,7 @@ impl Project {
                 // The user does not see a form in another window, so an agent uses `brigade ask`.
                 .arg("--no-ask-user")
                 .args(["--max-ai-credits", &run.limit.to_string()])
-                .args(self.settings()?.args);
+                .args(settings.args);
             if let Some(model) = &run.model {
                 copilot.args(["--model", model]);
             }

@@ -34,11 +34,11 @@
 
 ## Install
 
-You need a Mac or a Linux computer with [Rust](https://rustup.rs), tmux 3.4 or newer (`brew install tmux`), and the [GitHub Copilot CLI](https://docs.github.com/en/copilot/concepts/agents/about-copilot-cli). Sign in one time with `copilot login`.
-
 ```sh
-cargo install --locked --git https://github.com/alejo-valencia/brigade
+brew install alejo-valencia/tap/brigade
 ```
+
+This works on a Mac and on Linux with [Homebrew](https://brew.sh). [No Homebrew?](docs/guide.md#install-without-homebrew) You also need the [GitHub Copilot CLI](https://docs.github.com/en/copilot/concepts/agents/about-copilot-cli): sign in one time with `copilot login`.
 
 Then start it in your project, and write what you want in your own words:
 

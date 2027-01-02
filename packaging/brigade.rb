@@ -2,7 +2,6 @@
 class Brigade < Formula
   desc "Runs a team of GitHub Copilot agents side by side in your terminal"
   homepage "https://github.com/alejo-valencia/brigade"
-  version "@VERSION@"
   license any_of: ["MIT", "Apache-2.0"]
 
   depends_on "tmux"

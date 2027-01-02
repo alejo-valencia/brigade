@@ -2,6 +2,7 @@
 
 The details of Brigade: the screen, the rules, the agents, the tickets, the commands and the cost. To see what Brigade is and to install it, read the [README](../README.md).
 
+- [Install and update](#install-and-update)
 - [The screen and the keys](#the-screen-and-the-keys)
 - [The team for each task](#the-team-for-each-task)
 - [Your rules](#your-rules)
@@ -13,6 +14,34 @@ The details of Brigade: the screen, the rules, the agents, the tickets, the comm
 - [Use a team on a server](#use-a-team-on-a-server)
 - [Requirements and limits](#requirements-and-limits)
 - [Work on Brigade](#work-on-brigade)
+
+## Install and update
+
+With [Homebrew](https://brew.sh), on a Mac or on Linux. It also installs tmux:
+
+```sh
+brew install alejo-valencia/tap/brigade
+brew upgrade brigade        # later, for a new version
+```
+
+After an update, run `brigade` one time. It replaces the list of an open team and does not interrupt the agents. An agent gets new instructions when it starts the next time.
+
+### Install without Homebrew
+
+Install tmux 3.4 or newer, for example with `sudo apt install tmux`. Then take the program from the [newest release](https://github.com/alejo-valencia/brigade/releases/latest):
+
+```sh
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/alejo-valencia/brigade/releases/latest/download/brigade-linux-x86_64.tar.gz | tar -xz -C ~/.local/bin brigade
+```
+
+The other files are `brigade-linux-arm64.tar.gz`, `brigade-macos-arm64.tar.gz` (Apple silicon) and `brigade-macos-x86_64.tar.gz` (Intel). The folder `~/.local/bin` must be in your `PATH`. Run the command again for a new version.
+
+With [Rust](https://rustup.rs), you can also build the newest code:
+
+```sh
+cargo install --locked --git https://github.com/alejo-valencia/brigade
+```
 
 ## The screen and the keys
 
@@ -177,8 +206,7 @@ A message for you then becomes a notification of your own terminal. This works i
 
 ## Requirements and limits
 
-- macOS or Linux, Git, tmux 3.4 or newer, and the GitHub Copilot CLI. Sign in with `copilot login`. To install or update Brigade, you need Rust: run the `cargo install` command of the [README](../README.md#install) again.
-- Install tmux with `brew install tmux`, or on Debian and Ubuntu with `sudo apt install tmux`.
+- macOS 11 or newer, or Linux, with Git, tmux 3.4 or newer, and the GitHub Copilot CLI. Sign in with `copilot login`.
 - Tested with Copilot CLI 1.0.129 and tmux 3.4, 3.5a and 3.8.
 - Brigade answers Copilot's question "Do you trust the files in this folder?" for the agents that it starts. You answer it for the main agent.
 - Copilot's command sandbox must be off, which is its default. With the sandbox, agents cannot use Brigade. Then they see `Operation not permitted`.

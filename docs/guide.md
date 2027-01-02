@@ -148,7 +148,7 @@ If something goes wrong on the way:
 | Only you can decide something | The agent asks with a recommendation and closes. It uses no credits and no place in the queue until you answer, and then it continues with everything that it knew |
 | A service is down, or a long job must end | The agent gives Brigade a command that succeeds when it is ready. Brigade tries it after 1, 2, 5, 10 and then each 15 minutes, without credits. After 7 days it asks you |
 | Copilot has no connection, or you reached a rate limit | Brigade continues the session later, with the same times. New tickets wait |
-| The computer restarts, or a session crashes | `brigade` continues each open ticket in the same conversation and checkout |
+| The computer restarts, or a session crashes | `brigade` continues each open ticket in the same conversation and checkout. The agent can forget what it learned in the last turn, but its files and commits stay |
 | An agent stops and does not say why | It gets a note, three times at most. Then you get a question with the end of its screen |
 | A ticket reaches its credit limit | You decide if it can continue |
 | Your own files are in the way of a merge | Nothing is overwritten. The agent asks you |

@@ -69,7 +69,7 @@ Agents are fast. But work stops when nobody is there: at a question, a lost conn
 
 - **A blocked ticket continues alone.** The agent says how to see that the server is back. Brigade looks again and again, without AI credits, and then wakes the agent up.
 - **A question blocks only its own ticket.** It costs nothing until you answer, and then the agent still knows everything.
-- **Nothing is lost.** After a crash or a restart, each ticket continues where it was.
+- **A crash or a restart does not end the work.** Each open ticket continues, and its files and commits stay.
 - **Nothing is merged before your tests pass.** Merges happen one after the other, and your open files are never overwritten.
 - **Agents do not disturb each other.** With `brigade lock`, only one of them at a time uses the test database.
 - **You see the cost, and you limit it.** Each ticket shows its AI credits. At your limit, Brigade asks you.
@@ -111,7 +111,7 @@ The [guide](docs/guide.md) explains all settings, commands and keys.
 
 Most of the difference came from one problem: a reviewer in Copilot took "this ticket waits" for "not complete", and started an expensive model. We changed the texts for this, but we did not measure the full list again. [All numbers](docs/guide.md#what-it-costs)
 
-Brigade is for work that one session does not do well:
+Brigade is made for other work:
 
 - **Your list grows over days,** in one or several repositories, and you want to see the state of everything.
 - **You are away,** and the work must not stop at the first question, lost connection or restart.

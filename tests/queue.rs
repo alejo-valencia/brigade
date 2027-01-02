@@ -372,6 +372,36 @@ fn work_continues_after_a_crash_and_after_a_restart() {
 }
 
 #[test]
+fn a_ticket_that_the_user_stops_during_its_tests_is_not_merged() {
+    let s = queue();
+    let (started, go) = (s.root.join("started"), s.root.join("go"));
+    s.set(
+        "web",
+        &format!(
+            "    check: touch {}; until [ -f {} ]; do sleep 0.1; done\n",
+            started.display(),
+            go.display()
+        ),
+    );
+    s.add("web", &format!("Add a\n{}", build("a.txt", "a")), &[]);
+    s.ok("user", &["up"]);
+    s.until("tests", || started.exists());
+    let list = s.ok("user", &["list"]);
+    assert!(list.contains("tests and merges its work"), "{list}");
+    s.ok("user", &["hold", "1"]);
+    fs::write(&go, "").unwrap();
+    s.until("closed window", || s.open_windows() == [":list"]);
+    sleep(Duration::from_secs(2));
+    assert!(s.is("1", "draft") && !s.root.join("web/a.txt").exists());
+    // A window of the user does not stop a ticket with the same number.
+    s.tmux(&["new-window", "-d", "-t", "brigade-harbor:1", "sleep 600"]);
+    s.ok("user", &["ready", "1"]);
+    s.until("its window", || {
+        s.open_windows().contains(&"001".to_owned())
+    });
+}
+
+#[test]
 fn a_silent_agent_gets_a_note() {
     let s = queue();
     s.add(

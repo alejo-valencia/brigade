@@ -2,7 +2,7 @@
 //! does the work.
 use crate::{
     tickets::{same, State, Ticket},
-    tmux::{readable, Pane},
+    tmux::{has_input, readable, Pane},
     work::Run,
 };
 
@@ -111,11 +111,14 @@ impl Seen {
                 Step::Copilot(format!("The Copilot CLI ended: {text}"))
             };
         }
-        if self.has(TRUST) {
-            return Step::Trust;
-        }
-        if self.has(LIMIT) {
-            return Step::Limit;
+        // The same words can be in the work of an agent, but then the input line is there too.
+        if !has_input(&self.screen) {
+            if self.has(TRUST) {
+                return Step::Trust;
+            }
+            if self.has(LIMIT) {
+                return Step::Limit;
+            }
         }
         // The setup command can be quiet for a long time.
         if self.run.fresh || !self.idle(QUIET) {
@@ -341,6 +344,13 @@ mod tests {
         assert_eq!(old.step(0, 60), Step::Nothing);
         let mut limit = open("001", State::Working, 1, " Session limit reached\n ❯ Add");
         assert_eq!(limit.step(0, 60), Step::Limit);
+        let text = open(
+            "001",
+            State::Working,
+            1,
+            " Session limit reached\n─────\n❯\n─────",
+        );
+        assert_eq!(text.step(0, 60), Step::Nothing);
         // After an answer or a crash, it has no window, and Copilot would refuse to continue.
         limit.ticket.state = State::Ready;
         limit.pane = None;

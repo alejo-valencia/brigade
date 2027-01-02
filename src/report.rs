@@ -87,6 +87,13 @@ impl Project {
                         said.push(format!("`{command}` passes{on_top}."));
                     }
                 }
+                // The user can hold or drop a ticket during its tests.
+                let state = self.ticket(number)?.state;
+                ensure!(
+                    state == ticket.state,
+                    "this ticket is {} now, so nothing is merged",
+                    state.name()
+                );
                 checkout.merge()?;
                 merged = true;
                 said.push(format!("Your work is merged into `{target}`."));
@@ -147,9 +154,15 @@ impl Project {
     pub fn answer(&self, number: &str, text: &str) -> Result<String> {
         self.change(number, |ticket, run| {
             let number = &ticket.number;
-            let Some(question) = run.question.take() else {
-                bail!("ticket {number} has no question. To tell it something, use `brigade tell`");
-            };
+            ensure!(
+                ticket.state == State::Asks,
+                "ticket {number} has no question. To tell it something, use `brigade tell`"
+            );
+            let question = run.question.take().unwrap_or(Question {
+                text: String::new(),
+                recommend: "Continue.".into(),
+                about: About::Trouble,
+            });
             let own = Some(text.trim()).filter(|t| !t.is_empty());
             let answer = own.unwrap_or(question.recommend.trim());
             self.append(ticket, "Answer", answer)?;

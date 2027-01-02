@@ -26,11 +26,16 @@ impl Job {
             fs::create_dir_all(parent)?;
         }
         let output = File::create(&log)?;
+        // A command can use `brigade`, for example to look at another ticket.
+        let program = std::env::current_exe()?;
+        let folder_of_brigade = program.parent().unwrap_or(Path::new("."));
+        let path = std::env::var("PATH").unwrap_or_default();
         let child = Command::new("sh")
             .args(["-c", command])
             .current_dir(folder)
             // Many test programs wait for changes without this.
             .env("CI", "true")
+            .env("PATH", format!("{path}:{}", folder_of_brigade.display()))
             .stdin(Stdio::null())
             .stdout(output.try_clone()?)
             .stderr(output)
@@ -97,7 +102,9 @@ fn open(path: &Path) -> Result<File> {
 /// A name for a file, from any text.
 fn plain(name: &str) -> String {
     let plain = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
-    name.chars().map(plain).collect()
+    let name: Vec<char> = name.chars().map(plain).collect();
+    // The end of a long path says more than its start.
+    name[name.len().saturating_sub(150)..].iter().collect()
 }
 
 impl Project {

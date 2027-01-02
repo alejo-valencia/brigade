@@ -285,7 +285,10 @@ fn stop(project: &Project) -> Result<&'static str> {
         tmux::close(pane)?;
     }
     if let Some(session) = Session::find(project)? {
-        for pane in session.panes()? {
+        let mut panes = session.panes()?;
+        // This command can run in the user's session, and ends together with it.
+        panes.sort_by_key(|p| p.name == MAIN);
+        for pane in panes {
             tmux::close(&pane)?;
         }
     }

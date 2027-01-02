@@ -90,9 +90,11 @@ fn card(seen: &Seen, all: &[Seen]) -> Option<Card> {
     let mut recommend = None;
     let (section, text, time) = match ticket.state {
         State::Asks => {
-            let question = run.question.as_ref()?;
-            recommend = Some(question.recommend.clone());
-            (Section::Needs, question.text.clone(), since(run.ended))
+            // A person can write this state by hand, and then there is no question.
+            let question = run.question.as_ref();
+            recommend = question.map(|q| q.recommend.clone());
+            let text = question.map_or(String::new(), |q| q.text.clone());
+            (Section::Needs, text, since(run.ended))
         }
         State::Working if seen.pane.is_some() => {
             let text = if run.unpublished {

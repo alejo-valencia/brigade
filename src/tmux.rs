@@ -246,8 +246,12 @@ impl Session {
             name.truncate(name.rfind('-').unwrap_or(name.len()));
         }
         let index = ticket.number.parse::<u32>().unwrap_or(0).to_string();
-        let args = ["new-window", "-d", "-n", &name, "-t", &self.target(&index)];
-        launch(project, &args, &ticket.number, folder)
+        let open = |target: &str| {
+            let args = ["new-window", "-d", "-n", &name, "-t", target];
+            launch(project, &args, &ticket.number, folder)
+        };
+        // A window of the user can have this number already.
+        open(&self.target(&index)).or_else(|_| open(&self.target("")))
     }
     /// Show the workspace in this terminal.
     pub fn attach(&self) -> Result<()> {
@@ -473,6 +477,10 @@ fn input_area(screen: &[String]) -> Option<(usize, &str)> {
         })
     };
     (1..screen.len()).rev().find_map(find)
+}
+/// Copilot shows its input line, so no dialog is open.
+pub fn has_input(screen: &[String]) -> bool {
+    input_area(screen).is_some()
 }
 /// The part of a screen that is worth reading, without frames and the input area.
 pub fn readable(screen: &[String]) -> String {

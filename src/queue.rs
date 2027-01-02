@@ -22,8 +22,9 @@ const ERRORS: [&str; 5] = [
 ];
 /// A terminal that wrote nothing for this number of seconds is quiet.
 const QUIET: i64 = 5;
-/// The window of a ticket that does not work any more closes after this time at the latest.
-const LINGER: i64 = 60;
+/// The window of a ticket that does not work any more closes after this time at the latest. It is
+/// long, because Copilot saves some conversations only at the end of a turn.
+const LINGER: i64 = 600;
 const MOST_REMINDERS: u32 = 3;
 const MOST_CRASHES: u32 = 3;
 
@@ -365,7 +366,7 @@ mod tests {
         let mut asks = open("001", State::Asks, 1, "");
         asks.run.ended = 100;
         assert_eq!(asks.step(110, 60), Step::Nothing);
-        assert_eq!(asks.step(161, 60), Step::Close);
+        assert_eq!(asks.step(701, 60), Step::Close);
         assert_eq!(open("001", State::Done, 5, "").step(0, 60), Step::Close);
         assert_eq!(open("001", State::Dropped, 0, "").step(0, 60), Step::Close);
     }

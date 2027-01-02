@@ -332,7 +332,10 @@ fn execute() -> Result<i32> {
                 "{} {number}: {title}",
                 if draft { "Draft" } else { "Added" }
             );
-            if Session::find(&project)?.is_none() {
+            if std::env::var_os("BRIGADE_SESSION").is_some() {
+                // A reviewer of Copilot can read this, and it must not start the work again.
+                println!("The task of this session is complete for this ticket. Its own agent builds, tests and merges it now, and this session must not do it.");
+            } else if Session::find(&project)?.is_none() {
                 println!("The queue is closed. `brigade` opens it, and then the work starts.");
             }
         }

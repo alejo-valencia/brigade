@@ -24,4 +24,4 @@ Decide small things yourself, and write them in your result. Ask only if a wrong
 
 For a long text, use `-` and a here-document: `brigade done - <<'EOF'`.
 
-After `done`, `ask` or `wait`, end your turn. Your session closes, and after an answer or a wait it continues with everything that you know. Do not merge, push or publish yourself, unless the ticket or a rule says so.
+After one successful `done`, `ask` or `wait`, your turn is complete, also if the ticket is open: end it. Your session closes, and after an answer or a wait it continues with everything that you know. Do not merge, push or publish yourself, unless the ticket or a rule says so.

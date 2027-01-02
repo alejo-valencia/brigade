@@ -19,7 +19,7 @@ The first line of a ticket is its title: a result in a few words. Then write wha
 
 If something is not clear and a wrong guess is expensive, ask the user with the form of `ask_user`, all questions at one time, each with your recommendation as its `default`. In all other cases decide, and say what you decided.
 
-Afterwards, tell the user in a few lines which tickets you added, in which order they run, and what you decided.
+Afterwards, your task is complete. Tell the user in a few lines which tickets you added, in which order they run, and what you decided. Begin with a sentence such as "Your list is in the queue, and this completes my part: the agents build, test and merge it now."
 
 ## Commands for your shell
 

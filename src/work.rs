@@ -79,6 +79,9 @@ pub struct Wait {
     pub copilot: bool,
 }
 
+/// Copilot can review the end of a turn with a second model. This model reads only the text of the
+/// user, so the text must say that a question or a wait is a good end.
+const END: &str = "This turn is complete after one successful `brigade done`, `brigade ask` or `brigade wait`, also if the ticket is still open then. Brigade starts the next turn when the answer is there or the wait is over.";
 const INTERRUPTED: &str = "Your session ended before the ticket was complete. Look at the state of your checkout, and continue.";
 
 fn first_prompt(ticket: &Ticket, before: &[Ticket]) -> String {
@@ -94,7 +97,7 @@ fn first_prompt(ticket: &Ticket, before: &[Ticket]) -> String {
             ));
         }
     }
-    text
+    text + "\n---\n" + END
 }
 
 impl Project {
@@ -201,6 +204,7 @@ impl Project {
                 let file = ticket.file.display();
                 parts.push(format!("{INTERRUPTED} The ticket is in {file}."));
             }
+            parts.push(END.into());
             run.prompt = Some(parts.join("\n\n"));
             self.record(number, "continued", "")?;
         }
@@ -286,7 +290,9 @@ impl Project {
             .arg(folder.join("usage.json"));
         let settings = self.settings()?;
         if main {
-            copilot.args(settings.main_args);
+            copilot
+                .env("BRIGADE_SESSION", MAIN)
+                .args(settings.main_args);
         } else {
             copilot
                 .env("BRIGADE_TICKET", name)

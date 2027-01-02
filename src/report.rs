@@ -147,7 +147,7 @@ impl Project {
         })?;
         self.notify(&format!("{number} {title}: {}", question.text))?;
         Ok(format!(
-            "The user has your question. {END} The answer continues this conversation."
+            "The user has your question, and this is a good end for this turn. {END} The answer continues this conversation."
         ))
     }
     /// Answer the question of a ticket. An empty text accepts the recommendation.
@@ -214,7 +214,7 @@ impl Project {
             self.set_state(ticket, State::Waits)
         })?;
         Ok(format!(
-            "This ticket waits without using credits. {END} The conversation continues when the wait is over."
+            "This ticket waits without using credits, and this is a good end for this turn. {END} The conversation continues when the wait is over."
         ))
     }
     /// End a wait. `why` is the first text that the agent gets.

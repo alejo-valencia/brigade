@@ -145,6 +145,7 @@ fn a_list_of_tickets_is_done_and_merged_without_help() {
     let text = s.file(".brigade/run/001/brigade.instructions.md");
     assert!(text.contains("# You do ticket 001") && text.contains("`brigade/001-add-the-fares`"));
     let list = s.ok("user", &["list"]);
+    assert!(heard.contains("This turn is complete after one successful `brigade done`"));
     assert!(list.contains("Done (4):"), "{list}");
     assert!(
         list.contains("002 Add the stops (2.5 AIC)\n      stops.txt has north"),

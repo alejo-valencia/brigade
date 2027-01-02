@@ -45,7 +45,7 @@ jobs:
       - uses: ./.github/actions/tmux
       - name: Lint all targets
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Run a team of robots in tmux
+      - name: Run a queue of robots in tmux
         run: cargo test --locked
       - name: Build and start the release program
         run: cargo run --locked --release -- --version
@@ -75,7 +75,7 @@ jobs:
             export PATH="$HOME/.local/bin:$PATH"
           fi
           copilot --version
-      - name: Run a team of real Copilot sessions
+      - name: Run a queue of real Copilot sessions
         run: cargo test --locked --test copilot -- --ignored
 
   gate:

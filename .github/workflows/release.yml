@@ -1,6 +1,6 @@
 name: Release
 
-# A tag such as v0.5.0 publishes a version. Its message becomes the text of the release.
+# A tag such as v0.6.0 publishes a version. Its message becomes the text of the release.
 # A manual run only builds and tests the programs.
 on:
   push:
@@ -35,7 +35,7 @@ jobs:
         run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
       - uses: ./.github/actions/tmux
       - run: rustup target add "$TARGET"
-      - name: Build the program, and run a team of robots with it
+      - name: Build the program, and run a queue of robots with it
         run: cargo test --locked --release --target "$TARGET"
       - name: Pack the program
         run: |

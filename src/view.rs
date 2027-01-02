@@ -1,87 +1,23 @@
-//! The list beside the main agent: all agents and all open tickets at one look. It selects how much
-//! text it shows, so that everything fits. Only if its shortest form is too long, it scrolls.
+//! The list beside the user's session: the whole queue at one look. It selects how much text it
+//! shows, so that everything fits. Only if its shortest form is too long, it scrolls.
 use crate::{
+    board::{Board, Card, Section},
     credits::aic,
-    term::{cut, wrap, Color, Event, Line, BLUE, CORE, GRAY, GREEN, PURPLE, RED, YELLOW},
-    tickets::Ticket,
+    term::{wrap, Event, Line, CORE, RED, YELLOW},
 };
 
-/// What an agent does now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mood {
-    Working,
-    Idle,
-    Failed,
-    /// It waits for an answer of the user.
-    Asks,
-}
-/// An agent as the list shows it.
-#[derive(Clone, Debug, Default)]
-pub struct Member {
-    pub name: String,
-    /// The number of its tmux window. Without it, the agent is not open.
-    pub window: Option<String>,
-    /// For example `working 4m`.
-    pub state: Option<(Mood, String)>,
-    /// The credits of all its sessions.
-    pub credits: Option<f64>,
-    /// Its work now, or what it does.
-    pub text: String,
-    /// Messages that are not in its terminal yet.
-    pub waiting: usize,
-}
-/// A line of the log.
-#[derive(Clone, Debug)]
-pub struct News {
-    pub time: String,
-    /// For example `web-dev → main`.
-    pub way: String,
-    pub text: String,
-}
-#[derive(Clone, Debug, Default)]
-pub struct Facts {
-    pub members: Vec<Member>,
-    /// The credits of the team since its first day.
-    pub credits: f64,
-    pub tickets: Vec<Ticket>,
-    /// The newest one is last.
-    pub news: Vec<News>,
-    /// The tmux prefix, for example `ctrl+b`.
-    pub prefix: String,
-    pub problem: Option<String>,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Item {
-    Agent(String),
-    Ticket(String),
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
-    /// Open an item with the keyboard.
-    Open(Item),
-    /// Open an item with the mouse. The main agent gets the keyboard back.
-    Click(Item),
-    /// Give the keyboard back to the main agent.
+    /// Open a ticket with the keyboard.
+    Open(String),
+    /// Open a ticket with the mouse. The user's session gets the keyboard back.
+    Click(String),
+    /// Give the keyboard back to the user's session.
     Leave,
 }
-/// Lines that belong together, and the item that a click on them opens.
-type Block = (Option<usize>, Vec<Line>);
+/// Lines that belong together, and the ticket that a click on them opens.
+type Block = (Option<String>, Vec<Line>);
 
-/// The states are free text. The usual words get a color.
-pub fn color(state: &str) -> Color {
-    let has = |words: &[&str]| words.iter().any(|w| state.contains(w));
-    if has(&["you", "user", "wait", "block"]) {
-        YELLOW
-    } else if has(&["check", "review", "test"]) {
-        PURPLE
-    } else if has(&["publish", "releas", "merg", "deploy"]) {
-        GREEN
-    } else if has(&["plan", "design", "build", "work", "progress"]) {
-        BLUE
-    } else {
-        GRAY
-    }
-}
 fn header(name: &str, right: &str, width: usize) -> Line {
     let left = Line::default().title(name);
     let right = if right.is_empty() {
@@ -92,152 +28,121 @@ fn header(name: &str, right: &str, width: usize) -> Line {
     let rule = width.saturating_sub(left.width() + right.width() + 1);
     left.dim(format!(" {}", "─".repeat(rule))).join(right)
 }
-fn member(m: &Member, room: usize, column: usize, width: usize) -> Vec<Line> {
-    let name = format!("{:<column$}", m.name);
-    let credits = m.credits.map_or(Line::default(), |c| {
-        let text = Line::default();
-        if m.window.is_some() {
-            text.text(aic(c))
-        } else {
-            text.dim(aic(c))
-        }
-    });
-    let Some(window) = &m.window else {
-        let text = Line::default().dim(format!("   {name}  {}", m.text));
-        return vec![text.right(credits, width)];
-    };
-    let mut head = Line::default().dim(format!("{window:>2} ")).bold(name);
-    if let Some((mood, state)) = &m.state {
-        let color = match mood {
-            Mood::Working => GREEN,
-            Mood::Idle => GRAY,
-            Mood::Failed => RED,
-            Mood::Asks => YELLOW,
-        };
-        head = head.text(" ").label(color, state);
+/// How many lines a ticket gets for its title and for its text.
+fn space(section: Section, room: usize) -> (usize, usize) {
+    match (section, room) {
+        (Section::Needs, 3) => (2, 6),
+        (Section::Needs, 2) => (2, 3),
+        (Section::Needs, 1) => (1, 1),
+        (_, 3) => (2, 2),
+        (_, 2) => (1, 1),
+        _ => (1, 0),
     }
-    let waits = match m.waiting {
-        0 => None,
-        1 => Some("1 message waits".to_owned()),
-        n => Some(format!("{n} messages wait")),
-    };
-    if room < 2 {
-        head = match waits {
-            Some(text) => head.text(" ").label(YELLOW, &text),
-            None => head.dim(format!("  {}", m.text)),
-        };
-        return vec![head.right(credits, width)];
-    }
-    let mut lines = vec![head.right(credits, width)];
-    lines.push(Line::default().dim(format!("   {}", cut(&m.text, width - 3))));
-    if let Some(text) = waits {
-        let label = Line::default().text("   ").label(YELLOW, &text);
-        lines.push(label.dim(" until its input line is free").cut(width));
-    }
-    lines
 }
-fn ticket(t: &Ticket, room: usize, width: usize) -> Vec<Line> {
-    let state = Line::default().label(color(&t.state), &t.state);
-    let number = |line: Line| line.bold(t.number.clone()).text(" ");
-    if room < 2 {
-        let left = number(Line::default()).text(t.title.clone());
-        return vec![left.right(state, width)];
-    }
-    let place = t.number.chars().count() + 1;
+fn ticket(card: &Card, room: usize, width: usize) -> Vec<Line> {
+    let (most, rows) = space(card.section, room);
+    let place = card.number.chars().count() + 1;
+    let inner = width.saturating_sub(place);
     let indent = || Line::default().text(" ".repeat(place));
-    let title = wrap(&t.title, width.saturating_sub(place), room - 1);
-    let title = title.into_iter().enumerate().map(|(i, part)| {
-        let start = if i == 0 {
-            number(Line::default())
-        } else {
-            indent()
-        };
-        start.text(part)
-    });
-    let mut lines: Vec<_> = title.collect();
-    let agent = if t.agent.is_empty() { "" } else { "  " };
-    let state = state.dim(format!("{agent}{}", t.agent));
-    lines.push(indent().join(state).cut(width));
+    let mut facts = vec![card.time.clone()];
+    facts.extend((card.credits >= 0.05).then(|| aic(card.credits)));
+    // The order of the queue is a fact about a ticket, and not a text.
+    let short = card.section == Section::Next;
+    facts.extend(short.then(|| card.text.clone()));
+    facts.retain(|f| !f.is_empty());
+    let right = Line::default().dim(facts.join("  "));
+    let free = match right.width() {
+        0 => inner,
+        used => inner.saturating_sub(used + 1),
+    };
+    let mut title = wrap(&card.title, free, most).into_iter();
+    let first = title.next().unwrap_or_default();
+    let number = Line::default().bold(card.number.clone()).text(" ");
+    let first = if card.section == Section::Done {
+        number.text(first)
+    } else {
+        number.bold(first)
+    };
+    let mut lines = vec![if right.width() == 0 {
+        first
+    } else {
+        first.right(right, width)
+    }];
+    lines.extend(title.map(|l| indent().bold(l)));
+    if rows == 0 || short {
+        return lines;
+    }
+    let text = wrap(&card.text, inner, rows).into_iter();
+    lines.extend(text.map(|l| match card.section {
+        Section::Needs => indent().text(l),
+        _ => indent().dim(l),
+    }));
+    if let Some(recommend) = card.recommend.as_ref().filter(|_| room > 1) {
+        let text = wrap(&format!("Recommended: {recommend}"), inner, rows - 1);
+        lines.extend(text.into_iter().map(|l| indent().color(YELLOW, l)));
+    }
     lines
 }
 /// The list in one of four forms, from 3 (much space) to 0 (the shortest one).
-fn blocks(facts: &Facts, room: usize, width: usize) -> Vec<Block> {
+fn blocks(board: &Board, room: usize, width: usize) -> Vec<Block> {
     let mut blocks: Vec<Block> = Vec::new();
-    let gap = |blocks: &mut Vec<Block>, wanted: bool| {
-        if wanted {
-            blocks.push((None, vec![Line::default()]));
-        }
-    };
-    gap(&mut blocks, room > 1);
-    if let Some(problem) = &facts.problem {
+    let gap = |blocks: &mut Vec<Block>| blocks.push((None, vec![Line::default()]));
+    if room > 1 {
+        gap(&mut blocks);
+    }
+    if let Some(problem) = &board.problem {
         let text = wrap(problem, width, 3).into_iter();
         let mut lines = vec![Line::default().label(RED, "problem")];
         lines.extend(text.map(|l| Line::default().text(l)));
         blocks.push((None, lines));
-        gap(&mut blocks, true);
+        gap(&mut blocks);
     }
-    let credits = if facts.credits > 0.0 {
-        format!("total {}", aic(facts.credits))
-    } else {
-        String::new()
-    };
-    blocks.push((None, vec![header("Agents", &credits, width)]));
-    let names = facts.members.iter().map(|m| m.name.chars().count());
-    let column = names.max().unwrap_or(0);
-    let mut closed = Vec::new();
-    for (i, m) in facts.members.iter().enumerate() {
-        if room == 0 && m.window.is_none() {
-            closed.push(m.name.as_str());
+    let mut total = Some(board.credits).filter(|c| *c >= 0.05);
+    let mut before = false;
+    for section in Section::ALL {
+        let count = board.count(section);
+        if count == 0 {
             continue;
         }
-        let first = i > 0 && facts.members[i - 1].window.is_some();
-        gap(&mut blocks, room == 3 && (i == 0 || first));
-        blocks.push((Some(i), member(m, room, column, width)));
+        if before && room > 0 {
+            gap(&mut blocks);
+        }
+        before = true;
+        let mut right = match section {
+            Section::Working => format!("{count} of {}", board.slots),
+            _ => count.to_string(),
+        };
+        if let Some(credits) = total.take() {
+            right.push_str(&format!(" · total {}", aic(credits)));
+        }
+        blocks.push((None, vec![header(section.title(), &right, width)]));
+        // Old results are not important, and the header has their number.
+        let most = match section {
+            Section::Done => [0, 3, 5, 8][room],
+            _ => usize::MAX,
+        };
+        let cards = board.cards.iter().filter(|c| c.section == section);
+        for card in cards.take(most) {
+            if room == 3 {
+                gap(&mut blocks);
+            }
+            blocks.push((Some(card.number.clone()), ticket(card, room, width)));
+        }
     }
-    if !closed.is_empty() {
-        let text = format!("not open: {}", closed.join(", "));
-        let lines = wrap(&text, width.saturating_sub(3), 3).into_iter();
-        let lines = lines.map(|l| Line::default().dim(format!("   {l}")));
-        blocks.push((None, lines.collect()));
-    }
-    if facts.tickets.is_empty() {
-        return blocks;
-    }
-    gap(&mut blocks, room > 0);
-    let waiting = |t: &&Ticket| color(&t.state) == YELLOW;
-    let right = match facts.tickets.iter().filter(waiting).count() {
-        0 => format!("{} open", facts.tickets.len()),
-        1 => "1 waits for you".into(),
-        n => format!("{n} wait for you"),
-    };
-    blocks.push((None, vec![header("Tickets", &right, width)]));
-    for (i, t) in facts.tickets.iter().enumerate() {
-        gap(&mut blocks, room == 3);
-        blocks.push((Some(facts.members.len() + i), ticket(t, room, width)));
+    if !before {
+        let text = [
+            "No tickets yet.",
+            "",
+            "Say what you want at the left, one thing or a long list. Each thing becomes a ticket here, and the work starts.",
+        ];
+        let lines = text.iter().flat_map(|t| match wrap(t, width, 6) {
+            empty if empty.is_empty() => vec![String::new()],
+            lines => lines,
+        });
+        let lines = lines.map(|l| Line::default().dim(l)).collect();
+        blocks.push((None, lines));
     }
     blocks
-}
-/// The last messages, for space that is still free.
-fn news(facts: &Facts, room: usize, free: usize, width: usize) -> Vec<Line> {
-    let gap = usize::from(room == 3 && free > 6);
-    let count = free.saturating_sub(2 + gap).min(6).min(facts.news.len());
-    if count < 2 {
-        return Vec::new();
-    }
-    let news = &facts.news[facts.news.len() - count..];
-    let column = news
-        .iter()
-        .map(|n| n.way.chars().count())
-        .max()
-        .unwrap_or(0);
-    let mut lines = vec![Line::default(), header("Messages", "", width)];
-    lines.extend(vec![Line::default(); gap]);
-    lines.extend(news.iter().map(|n| {
-        let head = Line::default().dim(format!("{}  ", n.time));
-        let head = head.text(format!("{:<column$}  ", n.way));
-        head.dim(n.text.clone()).cut(width)
-    }));
-    lines
 }
 
 /// The state of the list: what is selected, and how far it is scrolled.
@@ -245,58 +150,55 @@ fn news(facts: &Facts, room: usize, free: usize, width: usize) -> Vec<Line> {
 pub struct View {
     /// The list has the keyboard.
     pub focused: bool,
+    /// The user's session is open beside the list, or in another window.
+    pub main: bool,
+    /// The tmux prefix, for example `ctrl+b`.
+    pub prefix: String,
     /// A short answer to the last action, in the place of the keys, and the seconds that it stays.
     note: Option<(String, u8)>,
     selected: usize,
     top: usize,
-    /// Move the selected item into view.
+    /// Move the selected ticket into view.
     follow: bool,
-    items: Vec<Item>,
-    /// The item in each row of the screen.
-    rows: Vec<Option<usize>>,
+    /// The tickets that this form shows, from top to bottom.
+    items: Vec<String>,
+    /// The ticket in each row of the screen.
+    rows: Vec<Option<String>>,
 }
 impl View {
-    pub fn draw(&mut self, facts: &Facts, width: usize, height: usize) -> Vec<Line> {
-        let agents = facts.members.iter().map(|m| Item::Agent(m.name.clone()));
-        let tickets = facts.tickets.iter().map(|t| Item::Ticket(t.number.clone()));
-        self.items = agents.chain(tickets).collect();
-        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+    pub fn draw(&mut self, board: &Board, width: usize, height: usize) -> Vec<Line> {
         // One column at each side stays free. The left one shows what is selected.
         let inner = width.saturating_sub(2).max(10);
         let space = height.saturating_sub(2);
         let lines = |room| {
-            let mut lines: Vec<(Option<usize>, Line)> = Vec::new();
-            for (item, block) in blocks(facts, room, inner) {
-                lines.extend(block.into_iter().map(|line| (item, line)));
+            let mut lines: Vec<(Option<String>, Line)> = Vec::new();
+            for (item, block) in blocks(board, room, inner) {
+                lines.extend(block.into_iter().map(|line| (item.clone(), line)));
             }
-            (room, lines)
+            lines
         };
         let mut forms = (0..=3).rev().map(lines);
-        let form = forms.find(|(_, lines)| lines.len() <= space);
-        let (room, mut lines) = form.unwrap_or_else(|| lines(0));
+        let form = forms.find(|lines| lines.len() <= space);
+        let mut lines = form.unwrap_or_else(|| lines(0));
+        self.items = lines.iter().filter_map(|l| l.0.clone()).collect();
+        self.items.dedup();
+        self.selected = self.selected.min(self.items.len().saturating_sub(1));
+        let selected = self.items.get(self.selected).cloned();
         let over = lines.len().saturating_sub(space);
-        if over == 0 {
-            let free = space - lines.len();
-            lines.extend(
-                news(facts, room, free, inner)
-                    .into_iter()
-                    .map(|l| (None, l)),
-            );
-        }
         if std::mem::take(&mut self.follow) {
-            let mine = |(item, _): &(Option<usize>, Line)| *item == Some(self.selected);
+            let mine = |(item, _): &(Option<String>, Line)| item.is_some() && *item == selected;
             let first = lines.iter().position(mine).unwrap_or(self.top);
             let last = lines.iter().rposition(mine).unwrap_or(self.top);
-            // The first item brings the header into view too.
+            // The first ticket brings the header into view too.
             let first = if self.selected == 0 { 0 } else { first };
             self.top = self.top.min(first).max((last + 1).saturating_sub(space));
         }
         self.top = self.top.min(over);
         lines.drain(..self.top);
         lines.truncate(space);
-        self.rows = lines.iter().map(|(item, _)| *item).collect();
-        let edge = |(item, line): (Option<usize>, Line)| {
-            let mine = self.focused && item == Some(self.selected);
+        self.rows = lines.iter().map(|(item, _)| item.clone()).collect();
+        let edge = |(item, line): (Option<String>, Line)| {
+            let mine = self.focused && item.is_some() && item == selected;
             let edge = Line::default();
             let edge = if mine {
                 edge.color(CORE, "▌")
@@ -308,7 +210,7 @@ impl View {
         let mut screen: Vec<_> = lines.into_iter().map(edge).collect();
         screen.resize(space, Line::default());
         screen.push(self.hidden(over).cut(width));
-        screen.push(self.keys(&facts.prefix, width).cut(width));
+        screen.push(self.keys(width).cut(width));
         screen
     }
     /// How much is out of view, and how to see it.
@@ -329,16 +231,22 @@ impl View {
             line
         }
     }
-    fn keys(&self, prefix: &str, width: usize) -> Line {
+    fn keys(&self, width: usize) -> Line {
         let line = Line::default().text(" ");
         if let Some(note) = &self.note {
             return line.color(CORE, note.0.clone());
         }
-        let (enter, agent) = (format!("{prefix} →"), format!("{prefix} 0-9"));
-        let keys: &[(&str, &str)] = if self.focused {
-            &[("↑ ↓", "select"), ("enter", "open"), ("esc", "back")]
-        } else {
-            &[("click", "open"), (&enter, "use keys"), (&agent, "agent")]
+        let enter = format!("{} →", self.prefix);
+        let keys: &[(&str, &str)] = match (self.main, self.focused) {
+            _ if self.items.is_empty() && self.main => &[],
+            (true, true) => &[("↑ ↓", "select"), ("enter", "open"), ("esc", "back")],
+            (true, false) => &[("click", "open"), (&enter, "use keys")],
+            (false, _) => &[
+                ("↑ ↓", "select"),
+                ("enter", "open"),
+                ("m", "main"),
+                ("esc", "leave"),
+            ],
         };
         let mut shown = line;
         for (i, (key, does)) in keys.iter().enumerate() {
@@ -379,9 +287,11 @@ impl View {
             Event::Enter => return Some(Act::Open(self.items.get(self.selected)?.clone())),
             Event::Leave => return Some(Act::Leave),
             Event::Click(row) => {
-                self.selected = (*self.rows.get(row)?)?;
-                return Some(Act::Click(self.items.get(self.selected)?.clone()));
+                let number = self.rows.get(row)?.clone()?;
+                self.selected = self.items.iter().position(|i| *i == number)?;
+                return Some(Act::Click(number));
             }
+            Event::Key(_) | Event::Back => return None,
         }
         if !matches!(event, Event::WheelUp | Event::WheelDown) {
             self.follow = true;
@@ -394,39 +304,46 @@ impl View {
 mod tests {
     use super::*;
 
-    fn facts(open: usize, tickets: usize) -> Facts {
-        let names = ["main", "dev", "dev-2", "architect", "pm", "qa", "release"];
-        let members = names.iter().enumerate().map(|(i, name)| Member {
-            name: (*name).into(),
-            window: (i < open).then(|| i.to_string()),
-            state: (0 < i && i < open).then(|| (Mood::Working, format!("working {i}m"))),
-            credits: (i < open).then_some(10.0),
-            text: format!("The work of {name}"),
-            waiting: 0,
-        });
-        let tickets = (1..=tickets).map(|n| Ticket {
-            number: format!("{n:03}"),
-            title: format!("Ticket {n} has a title that is longer than one line of the list"),
-            state: if n == 2 {
-                "waiting for you"
+    fn card(number: usize, section: Section) -> Card {
+        let asks = section == Section::Needs;
+        Card {
+            number: format!("{number:03}"),
+            title: format!("Ticket {number} has a title that is longer than one line of the list"),
+            section,
+            text: match section {
+                Section::Needs => "Which currency must the settings show?".into(),
+                Section::Waiting => "GitHub billing is locked".into(),
+                Section::Next => "after 003".into(),
+                Section::Done => "The total of May is correct".into(),
+                _ => String::new(),
+            },
+            recommend: asks.then(|| "The currency of the phone".into()),
+            time: if section == Section::Working {
+                "12m".into()
             } else {
-                "building"
-            }
-            .into(),
-            agent: "dev".into(),
-        });
-        let news = (0..9).map(|n| News {
-            time: format!("10:0{n}"),
-            way: "dev → main".into(),
-            text: format!("Message {n}"),
-        });
-        Facts {
-            members: members.collect(),
+                String::new()
+            },
+            credits: 8.0,
+        }
+    }
+    fn board(next: usize) -> Board {
+        use Section::*;
+        let first = [Needs, Working, Working, Waiting];
+        let cards = first.into_iter().chain(vec![Next; next]);
+        let cards = cards.chain([Drafts]).chain([Done; 12]);
+        let cards = cards.enumerate().map(|(i, section)| card(i + 1, section));
+        Board {
+            cards: cards.collect(),
             credits: 16483.2,
-            tickets: tickets.collect(),
-            news: news.collect(),
-            prefix: "ctrl+b".into(),
+            slots: 3,
             problem: None,
+        }
+    }
+    fn view() -> View {
+        View {
+            main: true,
+            prefix: "ctrl+b".into(),
+            ..View::default()
         }
     }
     fn text(lines: &[Line]) -> String {
@@ -434,109 +351,95 @@ mod tests {
     }
 
     #[test]
-    fn all_agents_and_tickets_fit_with_less_text_in_less_space() {
-        let facts = facts(4, 6);
+    fn everything_that_is_open_fits_with_less_text_in_less_space() {
+        let board = board(3);
         let mut before = usize::MAX;
-        for height in [60, 42, 34, 26, 20, 17] {
-            let lines = View::default().draw(&facts, 56, height);
+        for height in [90, 60, 40, 30, 24, 18] {
+            let lines = view().draw(&board, 56, height);
             let screen = text(&lines);
             assert_eq!(lines.len(), height, "{screen}");
             assert!(lines.iter().all(|l| l.width() <= 56), "{screen}");
-            for name in facts.members.iter().map(|m| &m.name) {
-                assert!(
-                    screen.contains(name.as_str()),
-                    "{name} in {height}:\n{screen}"
-                );
-            }
-            for t in &facts.tickets {
-                let head = format!(" {} Ticket", t.number);
+            for card in board.cards.iter().filter(|c| c.section != Section::Done) {
+                let head = format!(" {} Ticket", card.number);
                 assert!(screen.contains(&head), "{head} in {height}:\n{screen}");
             }
+            assert!(
+                screen.contains("Done ") && screen.contains("─ 12\n"),
+                "{screen}"
+            );
             assert!(!screen.contains("more"), "{height}:\n{screen}");
             let used = screen.lines().filter(|l| !l.trim().is_empty()).count();
             assert!(used <= before, "{height}:\n{screen}");
             before = used;
         }
-        let roomy = text(&View::default().draw(&facts, 56, 60));
-        assert!(
-            roomy.contains("longer than one line\n     of the list"),
-            "{roomy}"
-        );
-        assert!(roomy.contains(" waiting for you   dev"), "{roomy}");
-        assert!(roomy.contains("─ total 16,483 AIC\n"), "{roomy}");
-        assert!(roomy.contains("10:08  dev → main  Message 8"), "{roomy}");
-        let keys = |width| text(&View::default().draw(&facts, width, 60)[59..]);
-        assert_eq!(
-            keys(56).trim(),
-            "click open   ctrl+b → use keys   ctrl+b 0-9 agent"
-        );
-        assert_eq!(keys(46).trim(), "click open   ctrl+b → use keys");
+        let roomy = text(&view().draw(&board, 56, 90));
+        for part in [
+            "Needs you ─",
+            "─ 1 · total 16,483 AIC\n",
+            "     Which currency must the settings show?\n     Recommended: The currency of the phone\n",
+            "─ 2 of 3\n",
+            "12m  8.0 AIC\n",
+            "     GitHub billing is locked\n",
+            "after 003\n",
+            "     The total of May is correct\n",
+            " click open   ctrl+b → use keys",
+        ] {
+            assert!(roomy.contains(part), "{part:?} is missing in\n{roomy}");
+        }
+    }
+
+    #[test]
+    fn a_new_workspace_says_what_to_do() {
+        let screen = text(&view().draw(&Board::default(), 56, 20));
+        assert!(screen.contains("Say what you want at the left"), "{screen}");
+        assert!(!screen.contains("click"), "{screen}");
     }
 
     #[test]
     fn a_list_that_is_too_long_scrolls_and_says_how() {
-        let facts = facts(4, 30);
-        let mut view = View::default();
-        let screen = text(&view.draw(&facts, 40, 20));
+        let board = board(30);
+        let mut view = view();
+        let screen = text(&view.draw(&board, 40, 20));
         assert!(
             screen.contains("▼ ") && screen.contains("scroll: wheel"),
             "{screen}"
         );
-        assert!(
-            !screen.contains("▲") && !screen.contains("Message"),
-            "{screen}"
-        );
+        assert!(!screen.contains("▲"), "{screen}");
         view.on(Event::WheelDown);
-        let screen = text(&view.draw(&facts, 40, 20));
+        let screen = text(&view.draw(&board, 40, 20));
         assert!(screen.contains("▲ 2 more"), "{screen}");
         // The keys move the selection, and the list follows it.
         view.focused = true;
         for _ in 0..40 {
             view.on(Event::Down);
         }
-        let screen = text(&view.draw(&facts, 40, 20));
-        assert!(
-            screen.contains("▌030 Ticket") && !screen.contains("▼"),
-            "{screen}"
-        );
+        let screen = text(&view.draw(&board, 40, 20));
+        assert!(screen.contains("▌035 Ticket"), "{screen}");
         assert!(screen.contains("enter open"), "{screen}");
-        assert_eq!(
-            view.on(Event::Enter),
-            Some(Act::Open(Item::Ticket("030".into())))
-        );
+        assert_eq!(view.on(Event::Enter), Some(Act::Open("035".into())));
         for _ in 0..40 {
             view.on(Event::Up);
         }
-        let screen = text(&view.draw(&facts, 40, 20));
+        let screen = text(&view.draw(&board, 40, 20));
         assert!(
-            screen.contains("Agents") && screen.contains("▌ 0 main"),
+            screen.contains("Needs you") && screen.contains("▌001"),
             "{screen}"
         );
     }
 
     #[test]
-    fn a_click_opens_the_item_in_this_row() {
-        let facts = facts(2, 3);
-        let mut view = View::default();
-        let lines = view.draw(&facts, 56, 50);
+    fn a_click_opens_the_ticket_in_this_row() {
+        let board = board(3);
+        let mut view = view();
+        let lines = view.draw(&board, 56, 90);
         let row = |part: &str| lines.iter().position(|l| l.plain().contains(part));
         let mut click = |row: Option<usize>| view.on(Event::Click(row.unwrap()));
-        let ticket = |n: &str| Some(Act::Click(Item::Ticket(n.into())));
-        assert_eq!(click(row("Ticket 3")), ticket("003"));
-        assert_eq!(click(row("waiting for you")), ticket("002"));
-        let agent = Some(Act::Click(Item::Agent("dev".into())));
-        assert_eq!(click(row("The work of dev")), agent);
-        assert_eq!(click(row("Tickets")), None);
-        assert_eq!(click(Some(49)), None);
+        let ticket = |n: &str| Some(Act::Click(n.into()));
+        assert_eq!(click(row("002 Ticket")), ticket("002"));
+        assert_eq!(click(row("Recommended")), ticket("001"));
+        assert_eq!(click(row("billing")), ticket("004"));
+        assert_eq!(click(row("Waiting")), None);
+        assert_eq!(click(Some(89)), None);
         assert_eq!(view.on(Event::Leave), Some(Act::Leave));
-    }
-
-    #[test]
-    fn a_state_has_a_color_that_shows_who_must_act() {
-        assert_eq!(color("waiting for you"), YELLOW);
-        assert_eq!(color("checking"), PURPLE);
-        assert_eq!(color("publishing"), GREEN);
-        assert_eq!(color("building"), BLUE);
-        assert_eq!(color("new"), GRAY);
     }
 }

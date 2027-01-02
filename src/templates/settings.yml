@@ -1,0 +1,15 @@
+# Settings of Brigade. A change counts from the next start of a ticket.
+
+# Tickets that run at the same time.
+agents: 3
+# AI credits for one ticket. At this point, Brigade asks you.
+limit: 100
+# The model for the tickets. Without this line, your Copilot settings decide.
+# model: <name>
+# More options of the Copilot CLI for the tickets.
+# args: []
+
+# Shell commands for each repository:
+#   setup     prepares a new checkout, for example its packages
+#   check     must pass before a merge, on top of the newest state
+#   publish   runs after each merge. If it fails, the agent of the ticket corrects the cause

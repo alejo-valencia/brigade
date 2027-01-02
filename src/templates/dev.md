@@ -1,2 +1,0 @@
-- Read the project's own instructions, and the tests of the code that you change.
-- Commit your work on the branch of your checkout.

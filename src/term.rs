@@ -17,7 +17,6 @@ pub const CORE: Color = (234, 88, 12);
 pub const GREEN: Color = (63, 185, 80);
 pub const YELLOW: Color = (226, 170, 41);
 pub const BLUE: Color = (88, 166, 255);
-pub const PURPLE: Color = (171, 125, 248);
 pub const RED: Color = (248, 81, 73);
 pub const GRAY: Color = (75, 85, 99);
 /// A command or a file name in a text.
@@ -198,13 +197,33 @@ pub enum Event {
     Click(usize),
     WheelUp,
     WheelDown,
+    /// Another key. If a person writes a text, all letters are such keys.
+    Key(char),
+    /// Delete the last letter.
+    Back,
 }
-/// The keys and mouse actions in the input of a terminal.
-fn events(mut input: &[u8]) -> Vec<Event> {
+/// The first character of a text.
+fn letter(input: &[u8]) -> Option<char> {
+    let short = &input[..input.len().min(4)];
+    let valid = match std::str::from_utf8(short) {
+        Ok(text) => text,
+        Err(e) => std::str::from_utf8(&short[..e.valid_up_to()]).ok()?,
+    };
+    valid.chars().next().filter(|c| !c.is_control())
+}
+/// The keys and mouse actions in the input of a terminal. `writes`: the person writes a text.
+fn events(mut input: &[u8], writes: bool) -> Vec<Event> {
     let mut events = Vec::new();
     while let Some((first, rest)) = input.split_first() {
+        let c = letter(input);
         input = rest;
+        if let Some(c) = c.filter(|c| writes || !matches!(c, 'k' | 'j' | ' ' | 'q')) {
+            input = &rest[c.len_utf8() - 1..];
+            events.push(Event::Key(c));
+            continue;
+        }
         events.push(match first {
+            0x7f | 0x08 => Event::Back,
             b'k' => Event::Up,
             b'j' => Event::Down,
             b' ' => Event::PageDown,
@@ -248,6 +267,8 @@ pub struct Screen {
     before: libc::termios,
     shown: Vec<String>,
     size: (usize, usize),
+    /// The person writes a text, so letters are not commands.
+    pub writes: bool,
 }
 extern "C" fn resized(_: libc::c_int) {}
 impl Screen {
@@ -269,6 +290,7 @@ impl Screen {
             before,
             shown: Vec::new(),
             size: (0, 0),
+            writes: false,
         })
     }
     /// Columns and rows.
@@ -310,7 +332,7 @@ impl Screen {
         let mut bytes = [0; 1024];
         let read = stdin().lock().read(&mut bytes)?;
         ensure!(read > 0, "the terminal is closed");
-        Ok(events(&bytes[..read]))
+        Ok(events(&bytes[..read], self.writes))
     }
 }
 impl Drop for Screen {
@@ -344,13 +366,15 @@ mod tests {
     fn keys_and_the_mouse_are_events() {
         use Event::*;
         assert_eq!(
-            events(b"\x1b[A\x1bOBjk\x1b[5~\x1b[6~\r"),
+            events(b"\x1b[A\x1bOBjk\x1b[5~\x1b[6~\r", false),
             [Up, Down, Down, Up, PageUp, PageDown, Enter]
         );
         // A press on row 12, its release, the wheel, and another button.
         let mouse = b"\x1b[<0;5;12M\x1b[<0;5;12m\x1b[<65;5;1M\x1b[<64;5;1M\x1b[<2;5;3M";
-        assert_eq!(events(mouse), [Click(11), WheelDown, WheelUp]);
-        assert_eq!(events(b"\x1b"), [Leave]);
-        assert_eq!(events(b"xq\x1b["), [Leave]);
+        assert_eq!(events(mouse, false), [Click(11), WheelDown, WheelUp]);
+        assert_eq!(events(b"\x1b", true), [Leave]);
+        assert_eq!(events(b"xq\x1b[", false), [Key('x'), Leave]);
+        let text = [Key('j'), Key('ó'), Key(' '), Back, Enter];
+        assert_eq!(events("jó \x7f\r".as_bytes(), true), text);
     }
 }

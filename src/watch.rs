@@ -1,169 +1,53 @@
-//! The program beside the main agent. It shows the list, opens what the user selects, delivers
-//! waiting messages and reports silent agents.
+//! The program beside the user's session. It shows the list and does the work of the queue: it
+//! starts and closes sessions, looks at what they wait for, and publishes.
 use crate::{
-    agents::Card,
-    mail::{silent, Entry, Kind},
-    team::{Team, MAIN, USER},
-    term::{Event, Screen, YELLOW},
-    tickets::Ticket,
-    tmux::{asks, now, prefix, readable, tmux, Pane, Session},
-    view::{color, Act, Facts, Item, Member, Mood, News, View},
+    board::{Board, Section},
+    credits::on_screen,
+    project::{Project, MAIN},
+    queue::{next, to_publish, Seen, Step, BUSY},
+    report::UNTIL_MINUTES,
+    shell::Job,
+    term::{Event, Screen},
+    tickets::{State, Ticket},
+    tmux::{self, now, tmux, Pane, Session},
+    view::{Act, View},
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::{
     collections::HashMap,
+    fs::{File, TryLockError},
+    path::PathBuf,
     process::{Child, Command, Stdio},
+    thread::sleep,
     time::{Duration, Instant},
 };
 
-/// Copilot asks this one time for each new folder. The user answered it for the main agent.
-const TRUST: &str = "Do you trust the files in this folder?";
-/// Copilot shows this below its input line while it works.
-const BUSY: &str = "ctrl+c interrupt";
-/// A window with fewer columns has no space for the list beside the main agent.
+/// The title of a question form of Copilot.
+const FORM: &str = "Copilot needs information.";
+/// A window with fewer columns has no space for the list beside the user's session.
 const NARROW: usize = 90;
+/// A publish command can wait for the tests of a server.
+const PUBLISH_MINUTES: u64 = 6 * 60;
+const MOST_WAIT: i64 = 7 * 86400;
+const REMINDER: &str = "Your turn ended, but this ticket is still open. If it is complete, run `brigade done`. If only the user can decide something, run `brigade ask`. If something outside is not ready, run `brigade wait`. If one of your commands still runs, wait for its end.";
 
-/// Local time as HH:MM.
-pub fn clock(at: i64) -> String {
-    let mut t: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&at, &mut t) };
-    format!("{:02}:{:02}", t.tm_hour, t.tm_min)
-}
-fn news(e: &Entry) -> News {
-    let name = |name: &str| if name == USER { "you" } else { name }.to_owned();
-    // The path of a ticket is long, and its number says the same.
-    let words = e.text.lines().next().unwrap_or_default().split(' ');
-    let text: Vec<_> = words.filter(|w| !w.contains("/.brigade/")).collect();
-    let closed = if e.kind == Kind::Stop { "closed. " } else { "" };
-    let way = if e.from == e.to {
-        name(&e.to)
-    } else {
-        format!("{} → {}", name(&e.from), name(&e.to))
-    };
-    News {
-        time: clock(e.at),
-        way,
-        text: format!("{closed}{}", text.join(" ")),
-    }
-}
-fn mood(card: &Card) -> Option<Mood> {
-    let pane = card.pane.as_ref()?;
-    if pane.failed {
-        return Some(Mood::Failed);
-    }
-    if card.agent.name == MAIN {
-        if asks(&card.screen) {
-            return Some(Mood::Asks);
-        }
-        let busy = card.screen.iter().any(|l| l.contains(BUSY));
-        return busy.then_some(Mood::Working);
-    }
-    let busy = pane.quiet < 5;
-    Some(if busy { Mood::Working } else { Mood::Idle })
-}
-fn facts(team: &Team, cards: &[Card]) -> Result<Facts> {
-    let mut tickets = team.tickets();
-    // What waits for the user comes first.
-    tickets.sort_by_key(|t| color(&t.state) != YELLOW);
-    let entries = team.entries();
-    let costs = team.costs(&entries, cards)?;
-    let member = |card: &Card| {
-        let main = card.agent.name == MAIN;
-        let work = card.run.as_ref().map_or("", |r| r.work.trim());
-        let mut words = work.split(|c: char| !c.is_ascii_alphanumeric());
-        // The work usually names a ticket, and its title says more than the message.
-        let text = match words.find_map(|w| tickets.iter().find(|t| t.number == w)) {
-            Some(t) => format!("{} {}", t.number, t.title),
-            _ if main || work.is_empty() => card.agent.does.clone(),
-            _ => work.lines().next().unwrap_or_default().into(),
-        };
-        let mood = mood(card);
-        let state = match mood {
-            Some(Mood::Asks) => Some((Mood::Asks, "asks you".into())),
-            Some(mood) if main => Some((mood, "working".into())),
-            Some(mood) => Some((mood, card.state())),
-            None => None,
-        };
-        let mut costs = costs.iter().filter(|c| c.1 > 0.0);
-        let credits = costs.find(|c| c.0 == card.agent.name).map(|c| c.1);
-        Member {
-            name: card.agent.name.clone(),
-            window: card.pane.as_ref().map(|p| p.window.clone()),
-            state,
-            credits,
-            text,
-            waiting: card.waiting,
-        }
-    };
-    let mut members: Vec<_> = cards.iter().map(member).collect();
-    let window = |m: &Member| m.window.as_ref().and_then(|w| w.parse::<usize>().ok());
-    members.sort_by_key(|m| (m.window.is_none(), window(m)));
-    Ok(Facts {
-        news: entries.iter().map(news).collect(),
-        credits: costs.iter().map(|c| c.1).sum(),
-        members,
-        tickets,
-        ..Facts::default()
-    })
-}
-
-/// Answer the trust question, deliver messages, and report agents that stopped silently.
-fn serve(team: &Team, session: &Session, cards: &[Card], patience: i64) -> Result<()> {
-    for card in cards {
-        let Some(pane) = card.pane.as_ref().filter(|p| !p.failed) else {
-            continue;
-        };
-        let name = &card.agent.name;
-        let silent = |asked| silent(asked, now(), pane.quiet, patience);
-        team.deliver(session, name)?;
-        if name == MAIN {
-            continue;
-        }
-        if card.screen.iter().any(|l| l.contains(TRUST)) {
-            tmux(&["send-keys", "-t", &pane.id, "Enter"])?;
-        } else if card.waiting == 0 && card.owes.is_some_and(silent) {
-            let text = readable(&card.screen);
-            let lines: Vec<_> = text.lines().collect();
-            let end = lines[lines.len().saturating_sub(20)..].join("\n");
-            team.report_silence(session, name, &end)?;
-        }
-    }
-    Ok(())
-}
-/// The point in the tab of each window. Each change draws the screen again, so write only changes.
-fn mark(cards: &[Card], known: &mut HashMap<String, String>) -> Result<()> {
-    for card in cards {
-        let Some(pane) = &card.pane else { continue };
-        let state = match mood(card) {
-            Some(Mood::Working) => "working",
-            Some(Mood::Failed) => "failed",
-            Some(Mood::Idle) => "idle",
-            Some(Mood::Asks) => "asks",
-            None => "",
-        };
-        if known.insert(pane.id.clone(), state.into()).as_deref() != Some(state) {
-            tmux(&["set-option", "-w", "-t", &pane.id, "@state", state])?;
-        }
-    }
-    Ok(())
-}
 /// Where the list is, and in how much space.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Place {
     /// The columns of its window.
     total: usize,
-    /// The main agent is in the same window.
+    /// The user's session is in the same window.
     beside: bool,
     /// The terminal of the person has no space for both, for example a phone.
     narrow: bool,
 }
 impl Place {
-    /// Give the list a useful width beside the main agent, or a window of its own.
+    /// Give the list a useful width beside the user's session, or a window of its own.
     fn correct(self, own: &str, session: &Session, main: &str) -> Result<()> {
         let columns = (self.total / 3).clamp(30, 56).to_string();
-        let window = session.target("");
+        let window = session.target(tmux::LIST_WINDOW);
         let args: &[&str] = match (self.beside, self.narrow) {
-            (true, true) => &["break-pane", "-d", "-n", "team", "-s", own, "-t", &window],
+            (true, true) => &["break-pane", "-d", "-n", "queue", "-s", own, "-t", &window],
             (false, false) => &["join-pane", "-d", "-h", "-l", "40", "-s", own, "-t", main],
             (true, false) => &["resize-pane", "-t", own, "-x", &columns],
             (false, true) => return Ok(()),
@@ -173,20 +57,20 @@ impl Place {
     }
 }
 /// Open a ticket above the windows of the person who asked for it.
-fn open_ticket(team: &Team, session: &Session, number: &str) -> Result<Child> {
-    let client = session.client()?.context("nobody looks at the team")?;
+fn open_ticket(project: &Project, session: &Session, number: &str) -> Result<Child> {
+    let client = session.client()?.context("nobody looks at the queue")?;
     let width = client.width.saturating_sub(4).min(110);
     let most = client.height.saturating_sub(3);
     // The frame of the window needs two lines.
-    let height = (team.ticket_height(number, width.saturating_sub(2))? + 2).min(most);
+    let height = (project.page_height(number, width.saturating_sub(2))? + 2).min(most);
     let popup = Command::new("tmux")
         .args(["-u", "display-popup", "-E", "-b", "rounded"])
         .args(["-c", &client.name, "-w", &width.to_string()])
         .args(["-h", &height.to_string()])
         .args(["-S", "fg=#ea580c", "-T", &format!(" Ticket {number} ")])
-        .args(["-e", &format!("BRIGADE_ROOT={}", team.root.display())])
+        .args(["-e", &format!("BRIGADE_ROOT={}", project.root.display())])
         .arg(std::env::current_exe()?)
-        .args(["show-ticket", number])
+        .args(["page", number])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -194,71 +78,309 @@ fn open_ticket(team: &Team, session: &Session, number: &str) -> Result<Child> {
     popup.context("open the ticket")
 }
 
-/// What the loop knows about the team.
+/// A publish command that runs now.
+struct Publishing {
+    number: String,
+    command: String,
+    job: Job,
+}
 struct Watch<'a> {
-    team: &'a Team,
+    project: &'a Project,
     own: String,
     patience: i64,
-    cards: Vec<Card>,
-    facts: Facts,
+    all: Vec<Seen>,
+    board: Board,
+    /// The user's session.
+    main: Option<Pane>,
+    /// It was open since this program started.
+    had_main: bool,
+    /// Something was open at the last look.
+    active: bool,
     /// The place at the last look.
     place: Place,
     /// The options of the strip that are set already.
     states: HashMap<String, String>,
-    /// The last known credits of each conversation. A question hides them for some time.
-    credits: HashMap<String, f64>,
     popups: Vec<Child>,
+    looks: HashMap<String, Job>,
+    publishing: HashMap<PathBuf, Publishing>,
 }
 impl Watch<'_> {
-    fn main(&self) -> Option<&Pane> {
-        let main = self.cards.iter().find(|c| c.agent.name == MAIN)?;
-        main.pane.as_ref()
-    }
-    /// Look at the team one time, and do the work of the list.
+    /// Look at everything one time, and do the next steps.
     fn look(&mut self, view: &mut View) -> Result<()> {
         self.popups.retain_mut(|p| matches!(p.try_wait(), Ok(None)));
         let format = "#{window_width} #{window_index} #{pane_active}";
         let own = tmux(&["display-message", "-p", "-t", &self.own, format])?;
         let [total, window, active] = own.split(' ').collect::<Vec<_>>()[..] else {
-            bail!("tmux did not tell the place of the list");
+            anyhow::bail!("tmux did not tell the place of the list");
         };
         view.tick(active == "1");
-        self.cards = self.team.cards()?;
-        for card in &mut self.cards {
-            let Some(run) = &card.run else { continue };
-            if let Some(credits) = card.session {
-                self.credits.insert(run.conversation.clone(), credits);
+        let session = Session::find(self.project)?.context("the session is gone")?;
+        let panes = session.panes()?;
+        self.main = panes.iter().find(|p| p.name == MAIN).cloned();
+        view.main = self.main.is_some();
+        self.had_main |= view.main;
+        self.all = self.see(&panes)?;
+        let problem = self.work(&session).err();
+        // A step changes what a person must see.
+        self.all = self.see(&session.panes()?)?;
+        self.board = self.project.board(&self.all);
+        self.board.problem = problem.map(|p| format!("{p:#}"));
+        self.tell_the_end(&session)?;
+        self.arrange(&session, total.parse()?, window)
+    }
+    fn see(&self, panes: &[Pane]) -> Result<Vec<Seen>> {
+        let see = |ticket: Ticket| {
+            let number = ticket.number.as_str();
+            let pane = panes.iter().find(|p| p.name == number).cloned();
+            let screen = pane.as_ref().map(tmux::screen).transpose();
+            let mut run = self.project.run(number);
+            let shown = screen.as_ref().ok().and_then(|s| on_screen(s.as_ref()?));
+            let new = shown.filter(|shown| *shown > run.credits + 0.05);
+            let ended = pane.is_none() && self.project.run_dir(number).join("usage.json").exists();
+            if new.is_some() || ended {
+                let _guard = self.project.guard()?;
+                run = self.project.run(number);
+                run.credits = run.credits.max(new.unwrap_or_default());
+                if ended {
+                    self.project.settle(number, &mut run);
+                }
+                self.project.save(number, &run)?;
             }
-            card.session = self.credits.get(&run.conversation).copied();
-        }
-        let facts = facts(self.team, &self.cards)?;
-        let prefix = std::mem::take(&mut self.facts.prefix);
-        self.facts = Facts { prefix, ..facts };
-        let Some(session) = Session::find(self.team)? else {
-            return Ok(());
+            Ok(Seen {
+                busy: pane.is_some() && self.project.is_busy(number),
+                // The pane can close between two commands.
+                screen: screen.ok().flatten().unwrap_or_default(),
+                ticket,
+                run,
+                pane,
+            })
         };
-        if self.cards.iter().all(|c| c.pane.is_none()) {
-            // The user left the main agent, and nobody else works.
+        self.project.tickets().into_iter().map(see).collect()
+    }
+    /// One ticket with a problem must not stop the others, so the first problem comes at the end.
+    fn work(&mut self, session: &Session) -> Result<()> {
+        let all = std::mem::take(&mut self.all);
+        let mut problem = Ok(());
+        for seen in &all {
+            let done = self.step(session, seen);
+            let number = &seen.ticket.number;
+            problem = problem.and(done.with_context(|| format!("ticket {number}")));
+        }
+        let slots = self.project.settings().map(|s| s.agents);
+        for number in next(&all, *slots.as_ref().unwrap_or(&0)) {
+            if let Err(error) = self.project.begin(session, &number) {
+                let text = format!("This ticket cannot start: {error:#}");
+                let asked = self.project.ask_about_trouble(&number, &text, "Try again.");
+                problem = problem.and(asked);
+            }
+        }
+        problem.and(slots.map(|_| ())).and(self.publish(&all))
+    }
+    fn step(&mut self, session: &Session, seen: &Seen) -> Result<()> {
+        let (project, number) = (self.project, seen.ticket.number.as_str());
+        if seen.ticket.state == State::Working && seen.pane.is_some() && !seen.run.fresh {
+            project.deliver(session, number)?;
+        }
+        let close = || seen.pane.as_ref().map_or(Ok(()), tmux::close);
+        if let Some(mut job) = self.looks.remove(number) {
+            if seen.ticket.state != State::Waits {
+                job.stop();
+                return Ok(());
+            }
+            return match job.result()? {
+                None => {
+                    self.looks.insert(number.into(), job);
+                    Ok(())
+                }
+                Some(outcome) => self.looked(seen, outcome.is_ok()),
+            };
+        }
+        match seen.step(now(), self.patience) {
+            Step::Nothing => Ok(()),
+            Step::Trust => {
+                let pane = seen.pane.as_ref().context("no window")?;
+                tmux(&["send-keys", "-t", &pane.id, "Enter"]).map(|_| ())
+            }
+            Step::Close => close(),
+            Step::Limit => {
+                project.ask_for_credits(number)?;
+                close()
+            }
+            Step::Remind => {
+                {
+                    let _guard = project.guard()?;
+                    let mut run = project.run(number);
+                    run.reminders += 1;
+                    project.save(number, &run)?;
+                }
+                project.record(number, "reminded", "")?;
+                project.post(number, REMINDER)?;
+                project.deliver(session, number)
+            }
+            Step::Trouble(text) => {
+                let recommend = "Try again.";
+                project.ask_about_trouble(number, &text, recommend)?;
+                close()
+            }
+            Step::Copilot(reason) => {
+                close()?;
+                project.wait_for_copilot(number, &reason)?;
+                if project.run(number).errors == 4 {
+                    project.notify(&format!("Copilot has a problem: {reason}"))?;
+                }
+                Ok(())
+            }
+            Step::Look => {
+                let wait = seen.run.wait.as_ref();
+                let Some(wait) = wait else {
+                    return project.end_wait(number, "Continue.");
+                };
+                let Some(command) = &wait.until else {
+                    let why = if wait.copilot {
+                        "A problem of Copilot ended your last turn too early. Continue with the ticket."
+                    } else {
+                        "The time of your wait is over. Continue with the ticket."
+                    };
+                    return project.end_wait(number, why);
+                };
+                let log = project.run_dir(number).join("until.log");
+                let job = Job::start(command, &seen.run.folder, log, UNTIL_MINUTES)?;
+                self.looks.insert(number.into(), job);
+                Ok(())
+            }
+            Step::Free => {
+                let checkout = seen.run.checkout.as_ref().context("no checkout")?;
+                if let Some(rest) = checkout.close()? {
+                    project.record(number, "note", &rest)?;
+                }
+                let _guard = project.guard()?;
+                let mut run = project.run(number);
+                run.checkout = None;
+                project.save(number, &run)
+            }
+        }
+    }
+    /// An `until` command ended.
+    fn looked(&self, seen: &Seen, ready: bool) -> Result<()> {
+        let number = seen.ticket.number.as_str();
+        let wait = seen.run.wait.as_ref().context("nothing to wait for")?;
+        let command = wait.until.as_deref().unwrap_or_default();
+        if ready {
+            let why = format!(
+                "`{command}` succeeds now, so your wait is over ({}). Continue with the ticket.",
+                wait.reason
+            );
+            return self.project.end_wait(number, &why);
+        }
+        if now() - wait.since > MOST_WAIT {
+            let text = format!(
+                "This ticket waits for 7 days: {}. `{command}` still fails.",
+                wait.reason
+            );
+            return self
+                .project
+                .ask_about_trouble(number, &text, "Wait 7 days more.");
+        }
+        self.project.wait_longer(number)
+    }
+    fn publish(&mut self, all: &[Seen]) -> Result<()> {
+        let mut ended = Vec::new();
+        for (repo, running) in &mut self.publishing {
+            if let Some(outcome) = running.job.result()? {
+                ended.push((repo.clone(), outcome));
+            }
+        }
+        for (repo, outcome) in ended {
+            let Some(done) = self.publishing.remove(&repo) else {
+                continue;
+            };
+            self.project
+                .published(&done.number, &done.command, outcome)?;
+        }
+        for seen in to_publish(all) {
+            let number = seen.ticket.number.as_str();
+            let commands = self.project.settings()?.repository(&seen.ticket.folder);
+            let (Some(command), Some(checkout)) = (commands.publish, &seen.run.checkout) else {
+                self.project.published(number, "", Ok(()))?;
+                continue;
+            };
+            if self.publishing.contains_key(&checkout.repo) {
+                continue;
+            }
+            let Some(place) = checkout.place_of_target()? else {
+                let why = format!("The branch `{}` is not open there.", checkout.target);
+                self.project.published(number, &command, Err(why))?;
+                continue;
+            };
+            let log = self.project.run_dir(number).join("publish.log");
+            let job = Job::start(&command, &place, log, PUBLISH_MINUTES)?;
+            let number = number.to_owned();
+            let running = Publishing {
+                number,
+                command,
+                job,
+            };
+            self.publishing.insert(checkout.repo.clone(), running);
+        }
+        Ok(())
+    }
+    /// Tell the user when nothing is left to do.
+    fn tell_the_end(&mut self, session: &Session) -> Result<()> {
+        let count = |section| self.board.count(section);
+        let active = [Section::Working, Section::Waiting, Section::Next];
+        let active = active.into_iter().any(|s| count(s) > 0);
+        let complete = self.active && !active && count(Section::Needs) == 0;
+        self.active = active;
+        if complete {
+            self.project.notify("All tickets are done.")?;
+        }
+        if self.had_main && self.main.is_none() && !active {
+            // The user left, and nothing is left to do.
             tmux(&["kill-session", "-t", &format!("={}", session.name)])?;
         }
-        // A problem with the screen must not stop the messages.
-        let served = serve(self.team, &session, &self.cards, self.patience);
-        served.and(self.arrange(&session, total.parse()?, window))
+        Ok(())
+    }
+    /// The point in the tab of each window.
+    fn marks(&self) -> Result<Vec<(String, &'static str)>> {
+        let mut marks = Vec::new();
+        for seen in &self.all {
+            if let Some(pane) = &seen.pane {
+                let works = seen.ticket.state == State::Working;
+                marks.push((pane.id.clone(), if works { "working" } else { "" }));
+            }
+        }
+        if let Some(main) = &self.main {
+            let screen = tmux::screen(main)?;
+            let has = |text: &str| screen.iter().any(|l| l.contains(text));
+            let state = if has(BUSY) {
+                "working"
+            } else if has(FORM) {
+                "asks"
+            } else {
+                ""
+            };
+            marks.push((main.id.clone(), state));
+        }
+        Ok(marks)
     }
     /// Keep the list in its place and the strip up to date.
     fn arrange(&mut self, session: &Session, total: usize, window: &str) -> Result<()> {
-        mark(&self.cards, &mut self.states)?;
-        let waiting = |t: &&Ticket| color(&t.state) == YELLOW;
-        let waits = match self.facts.tickets.iter().filter(waiting).count() {
+        // Each change draws the screen again, so write only changes.
+        for (pane, state) in self.marks()? {
+            if self.states.insert(pane.clone(), state.into()).as_deref() != Some(state) {
+                tmux(&["set-option", "-w", "-t", &pane, "@state", state])?;
+            }
+        }
+        let asks = match self.board.count(Section::Needs) {
             0 => String::new(),
             n => n.to_string(),
         };
-        if self.states.get("@waits") != Some(&waits) {
-            let target = session.target("");
-            tmux(&["set-option", "-t", &target, "@waits", &waits])?;
-            self.states.insert("@waits".into(), waits);
+        if self.states.get("@asks") != Some(&asks) {
+            tmux(&["set-option", "-t", &session.target(""), "@asks", &asks])?;
+            self.states.insert("@asks".into(), asks);
         }
-        let Some(main) = self.main() else {
+        let Some(main) = &self.main else {
+            self.place = Place::default();
             return Ok(());
         };
         let place = Place {
@@ -273,72 +395,99 @@ impl Watch<'_> {
         Ok(())
     }
     fn act(&mut self, act: Act, view: &mut View) -> Result<()> {
-        let session = Session::find(self.team)?.context("the team is not open")?;
-        let main = self.main().map_or(&self.own, |p| &p.id).clone();
-        let (item, mouse) = match act {
-            Act::Open(item) => (Some(item), false),
-            Act::Click(item) => (Some(item), true),
+        let session = Session::find(self.project)?.context("the session is gone")?;
+        let (number, mouse) = match act {
+            Act::Open(number) => (Some(number), false),
+            Act::Click(number) => (Some(number), true),
             Act::Leave => (None, true),
         };
-        let agent = matches!(item, Some(Item::Agent(_)));
-        if mouse || agent {
-            // The next key belongs to the main agent again.
-            tmux(&["select-pane", "-t", &main])?;
-            view.focused = false;
+        let pane = self.all.iter().find_map(|s| {
+            let mine = Some(&s.ticket.number) == number.as_ref();
+            // The window of a ticket with a question closes soon, and its page has the question.
+            let works = s.ticket.state == State::Working;
+            s.pane.as_ref().filter(|_| mine && works)
+        });
+        match &self.main {
+            // The next key belongs to the user's session again.
+            Some(main) if mouse || pane.is_some() => {
+                tmux(&["select-pane", "-t", &main.id])?;
+                view.focused = false;
+            }
+            _ => {}
         }
-        match item {
-            Some(Item::Ticket(number)) => {
-                self.popups.push(open_ticket(self.team, &session, &number)?);
+        match (number, pane, &self.main) {
+            (Some(_), Some(pane), _) => tmux(&["select-window", "-t", &pane.id])?,
+            (Some(number), None, _) => {
+                let popup = open_ticket(self.project, &session, &number)?;
+                self.popups.push(popup);
+                return Ok(());
             }
-            Some(Item::Agent(name)) => {
-                let card = self.cards.iter().find(|c| c.agent.name == name);
-                match card.and_then(|c| c.pane.as_ref()) {
-                    Some(pane) => {
-                        tmux(&["select-window", "-t", &pane.id])?;
-                    }
-                    None => view.say(format!("{name} is not open. {MAIN} opens it.")),
-                }
-            }
-            None => {
-                tmux(&["select-window", "-t", &main])?;
-            }
-        }
+            (None, _, Some(main)) => tmux(&["select-window", "-t", &main.id])?,
+            (None, _, None) => tmux(&["detach-client", "-s", &session.target("")])?,
+        };
         Ok(())
     }
 }
-pub fn watch(team: &Team) -> Result<()> {
-    let own = std::env::var("TMUX_PANE").context("this command runs beside the main agent")?;
+/// Two of these programs would start each ticket two times.
+fn only_one(project: &Project) -> Result<File> {
+    let file = File::create(project.dir.join("run/queue"))?;
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                ensure!(Instant::now() < end, "the queue runs already");
+                sleep(Duration::from_millis(200));
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+pub fn watch(project: &Project) -> Result<()> {
+    let own = std::env::var("TMUX_PANE").context("this command runs in the window of Brigade")?;
+    drop(project.guard()?);
+    let _lock = only_one(project)?;
     let patience = std::env::var("BRIGADE_PATIENCE").ok();
     let mut watch = Watch {
-        team,
+        project,
         own,
-        patience: patience.and_then(|s| s.parse().ok()).unwrap_or(20),
-        cards: Vec::new(),
-        facts: Facts {
-            prefix: prefix()?,
-            ..Facts::default()
-        },
+        patience: patience.and_then(|s| s.parse().ok()).unwrap_or(60),
+        all: Vec::new(),
+        board: Board::default(),
+        main: None,
+        had_main: false,
+        active: false,
         place: Place::default(),
         states: HashMap::new(),
-        credits: HashMap::new(),
         popups: Vec::new(),
+        looks: HashMap::new(),
+        publishing: HashMap::new(),
     };
-    let (mut screen, mut view) = (Screen::open()?, View::default());
+    let mut screen = Screen::open()?;
+    let mut view = View::default();
+    view.prefix = tmux::prefix()?;
     let mut next = Instant::now();
     loop {
         if Instant::now() >= next {
             next = Instant::now() + Duration::from_secs(1);
-            let problem = watch.look(&mut view).err();
-            watch.facts.problem = problem.map(|p| format!("{p:#}"));
+            if let Err(problem) = watch.look(&mut view) {
+                watch.board.problem = Some(format!("{problem:#}"));
+            }
         }
         let (width, height) = screen.size();
-        screen.show(&view.draw(&watch.facts, width, height))?;
+        screen.show(&view.draw(&watch.board, width, height))?;
         let wait = next.saturating_duration_since(Instant::now());
         for event in screen.events(wait)? {
             // A key reaches the list only when it has the keyboard.
             view.focused |= matches!(event, Event::Up | Event::Down | Event::Enter);
-            let act = view.on(event);
-            if let Some(Err(problem)) = act.map(|act| watch.act(act, &mut view)) {
+            let done = if event == Event::Key('m') && !view.main {
+                let session = Session::open(project, true);
+                session.and_then(|s| tmux(&["select-window", "-t", &s.target("0")]).map(|_| ()))
+            } else {
+                let act = view.on(event);
+                act.map_or(Ok(()), |act| watch.act(act, &mut view))
+            };
+            if let Err(problem) = done {
                 view.say(format!("{problem:#}"));
             }
         }

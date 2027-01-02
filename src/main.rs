@@ -1,91 +1,158 @@
-mod agents;
+mod board;
 mod credits;
+mod git;
 mod mail;
+mod old;
 mod page;
-mod team;
+mod project;
+mod queue;
+mod report;
+mod shell;
 mod term;
 mod tickets;
 mod tmux;
 mod view;
 mod watch;
-use agents::Start;
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
-use credits::aic;
-use mail::Kind;
+mod work;
+use anyhow::{bail, ensure, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use project::{Project, MAIN};
+use queue::Seen;
 use std::io::{self, IsTerminal, Read, Write};
-use team::{Team, MAIN};
-use tmux::Session;
+use tickets::{numbers, New};
+use tmux::{now, Session};
+use work::{About, Question, Wait};
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "A team of Copilot sessions in tmux that follows your written rules.\nWithout a command, brigade opens the team."
+    about = "A queue for GitHub Copilot. It works on your list of tickets, and asks you only what you must decide.\nWithout a command, brigade opens the queue in this folder."
 )]
 struct Cli {
     #[command(subcommand)]
     action: Option<Action>,
 }
+#[derive(Args)]
+struct Add {
+    /// The first line is the title. Use - to read it from standard input
+    #[arg(allow_hyphen_values = true)]
+    text: String,
+    /// The folder of the work, from the folder that contains .brigade
+    #[arg(long = "in", value_name = "FOLDER")]
+    folder: Option<String>,
+    /// Start it when these tickets are merged, for example 3,4
+    #[arg(long, value_name = "TICKETS")]
+    after: Option<String>,
+    /// Start it before all other tickets
+    #[arg(long)]
+    first: bool,
+    /// Do not start it before `brigade ready`
+    #[arg(long)]
+    draft: bool,
+    /// Work in the folder itself, for example for a live system
+    #[arg(long)]
+    no_checkout: bool,
+    /// The model for this ticket
+    #[arg(long)]
+    model: Option<String>,
+}
 #[derive(Subcommand)]
 enum Action {
-    /// Create the files of a team in this folder
+    /// Prepare this folder: find its repositories, and write the settings and the rules
     Init,
-    /// Show each agent, what it does, its work now, and the credits
-    List,
-    /// Open a terminal for an agent and give it work
-    Start {
-        agent: String,
-        /// Use - to read it from standard input
-        #[arg(allow_hyphen_values = true)]
-        work: String,
-        #[arg(long)]
-        model: Option<String>,
-        /// Start its checkout at this branch or commit
-        #[arg(long, value_name = "COMMIT")]
-        at: Option<String>,
-        /// Open its last conversation and checkout again
-        #[arg(long = "continue", conflicts_with = "at")]
-        again: bool,
-    },
-    /// Send a message to an open agent, or to `user`
-    Send {
-        to: String,
-        /// Use - to read it from standard input
-        #[arg(allow_hyphen_values = true)]
-        message: String,
-        /// The agent has nothing to report after this message, so its silence is not a problem
-        #[arg(long)]
-        no_answer: bool,
-    },
-    /// Show the screen of an agent
-    Read { agent: String },
-    /// Close the terminal of an agent. Its commits stay
-    Stop {
-        #[arg(required_unless_present = "all")]
-        agent: Option<String>,
-        /// Close all agents and the team
+    /// Start the queue without opening it, for example on a server
+    Up,
+    /// Put a ticket into the queue
+    Add(Add),
+    /// Show the questions, the open tickets and the last results
+    List {
+        /// Show all results
         #[arg(long)]
         all: bool,
     },
-    /// Show the last messages
+    /// Show everything about a ticket
+    Show { ticket: String },
+    /// Answer the question of a ticket
+    Answer {
+        ticket: String,
+        /// Without a text, accept the recommendation
+        #[arg(allow_hyphen_values = true)]
+        text: Option<String>,
+    },
+    /// Say something to the agent of a ticket
+    Tell {
+        ticket: String,
+        /// Use - to read it from standard input
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
+    /// Start drafts, or continue tickets after `brigade hold`
+    Ready {
+        #[arg(required = true)]
+        tickets: Vec<String>,
+    },
+    /// Stop a ticket for now. Its work stays
+    Hold { ticket: String },
+    /// Take a ticket out of the queue. Its commits stay on their branch
+    Drop { ticket: String },
+    /// Close everything. Open tickets continue at the next start
+    Stop,
+    /// Show what happened
     Log {
         #[arg(short = 'n', default_value_t = 20)]
         count: usize,
+    },
+    /// For an agent: test and merge the work, and close the ticket
+    Done {
+        /// What is different now, how you checked it, and what is open. Use - for standard input
+        #[arg(allow_hyphen_values = true)]
+        summary: String,
+    },
+    /// For an agent: ask the user
+    Ask {
+        /// Use - to read it from standard input
+        #[arg(allow_hyphen_values = true)]
+        question: String,
+        /// What you would do
+        #[arg(long, allow_hyphen_values = true)]
+        recommend: String,
+    },
+    /// For an agent: stop until something outside is ready
+    Wait {
+        reason: String,
+        /// Continue when this shell command succeeds
+        #[arg(long, value_name = "COMMAND", required_unless_present = "time")]
+        until: Option<String>,
+        /// Continue after this time, for example 30m
+        #[arg(long = "for", value_name = "TIME", value_parser = shell::seconds, conflicts_with = "until")]
+        time: Option<i64>,
+        /// The time between two looks. Without it, the time grows from 1 to 15 minutes
+        #[arg(long, value_parser = shell::seconds, requires = "until")]
+        every: Option<i64>,
+    },
+    /// Run a command while no other ticket uses the same thing, for example a test database
+    Lock {
+        name: String,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
     },
     #[command(hide = true)]
     RunAgent { name: String },
     #[command(hide = true)]
     Watch,
     #[command(hide = true)]
-    ShowTicket { number: String },
+    Page { number: String },
 }
 
 const WARNING: &str = "The agents can do everything on this computer that you can do, without a question.\nUse them only with repositories that you trust.";
 
 fn main() {
-    if let Err(e) = execute() {
-        eprintln!("brigade: {e:#}");
-        std::process::exit(1)
+    match execute() {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("brigade: {e:#}");
+            std::process::exit(1)
+        }
     }
 }
 fn text(argument: String) -> Result<String> {
@@ -101,151 +168,230 @@ fn yes(question: &str) -> Result<bool> {
     io::stdout().flush()?;
     let mut answer = String::new();
     let read = io::stdin().read_line(&mut answer)?;
-    Ok(read > 0
-        && matches!(
-            answer.trim().to_ascii_lowercase().as_str(),
-            "" | "y" | "yes"
-        ))
+    let answer = answer.trim().to_ascii_lowercase();
+    Ok(read > 0 && matches!(answer.as_str(), "" | "y" | "yes"))
 }
-fn init() -> Result<Team> {
-    let (team, names) = Team::init(&std::env::current_dir()?)?;
-    println!("Created {}", team.dir.display());
-    println!("  TEAM.md   the rules of the team. Read and change them");
-    println!("  agents/   one file for each agent: {}", names.join(", "));
-    Ok(team)
+fn init() -> Result<Project> {
+    let (project, found) = Project::init(&std::env::current_dir()?)?;
+    println!("Created {}", project.dir.display());
+    println!("  settings.yml   the commands for each repository. Look at them now:");
+    for (folder, commands) in &found {
+        let check = match &commands.check {
+            Some(command) => format!("tests with `{command}` before each merge"),
+            None => "has no test command, so nothing is tested before a merge".into(),
+        };
+        println!("                 {folder}: {check}");
+    }
+    println!("  RULES.md       what every agent must know");
+    Ok(project)
 }
 fn open() -> Result<()> {
     let person = io::stdin().is_terminal() && io::stdout().is_terminal();
-    let team = match Team::find()? {
-        Some(team) => team,
+    let project = match Project::find()? {
+        Some(project) => project,
         None if person => {
-            println!("This folder has no team yet. Brigade creates .brigade with the rules of the");
-            println!("team and one file for each agent.\n\n{WARNING}\n");
-            anyhow::ensure!(yes("Create the team?")?, "nothing changed");
+            if Project::find_old()?.is_some() {
+                println!("This folder has a team of an older Brigade. The new Brigade is different: each");
+                println!("ticket gets one agent, and there are no roles. Your tickets stay, and the files");
+                println!("of the team move to .brigade/old.\n\n{WARNING}\n");
+            } else {
+                println!("Brigade is new in this folder. It creates .brigade with its settings, its rules");
+                println!("and your tickets.\n\n{WARNING}\n");
+            }
+            ensure!(yes("Continue?")?, "nothing changed");
             init()?
         }
-        None => anyhow::bail!("no team here; create one with `brigade init`"),
+        None => bail!("prepare this folder first with `brigade init`"),
     };
+    project.settings()?;
     if !person {
-        return list(&team);
+        println!("{}", list(&project, 5)?);
+        return Ok(());
     }
-    let live = match Session::find(&team)? {
+    let live = match Session::find(&project)? {
         Some(s) => s.pane(MAIN)?.is_some(),
         None => false,
     };
-    let earlier = team
-        .last_run(MAIN)
-        .is_some_and(|r| !r.conversation.is_empty());
+    let earlier = !project.run(MAIN).conversation.is_empty();
     if !live && earlier && !yes("Continue the last conversation?")? {
-        team.forget_conversation()?;
+        project.forget_conversation()?;
     }
-    Session::open(&team)?.attach()
+    Session::open(&project, true)?.attach()
 }
-fn list(team: &Team) -> Result<()> {
-    let cards = team.cards()?;
-    for card in &cards {
-        let mut head = format!("{}: {}", card.agent.name, card.state());
-        if let Some(credits) = card.session {
-            head.push_str(&format!(", {} in this session", aic(credits)));
+fn list(project: &Project, results: usize) -> Result<String> {
+    let session = Session::find(project)?;
+    let panes = session.as_ref().map_or(Ok(Vec::new()), Session::panes)?;
+    let see = |ticket: tickets::Ticket| {
+        let pane = panes.iter().find(|p| p.name == ticket.number).cloned();
+        let mut run = project.run(&ticket.number);
+        run.credits = project.credits(&ticket.number);
+        Seen {
+            busy: pane.is_some() && project.is_busy(&ticket.number),
+            run,
+            pane,
+            screen: Vec::new(),
+            ticket,
         }
-        println!("{head}");
-        println!("  does: {}", card.agent.does);
-        if card.agent.name != MAIN && card.run.is_some() {
-            println!("  work: {}", card.details().join("\n  "));
+    };
+    let all: Vec<_> = project.tickets().into_iter().map(see).collect();
+    let mut text = project.board(&all).text(results);
+    if session.is_none() {
+        text.push_str("\nThe queue is closed. `brigade` opens it, and then the work continues.");
+    }
+    Ok(text)
+}
+fn show(project: &Project, number: &str) -> Result<()> {
+    let ticket = project.ticket(number)?;
+    let run = project.run(&ticket.number);
+    println!("{}", std::fs::read_to_string(&ticket.file)?.trim_end());
+    println!("\n---\nfile: {}", ticket.file.display());
+    if let Some(checkout) = &run.checkout {
+        println!("checkout: {}", checkout.path.display());
+        println!("branch: {} for {}", checkout.branch, checkout.target);
+    }
+    if let Some(wait) = &run.wait {
+        println!("waits for: {}", wait.reason);
+        if let Some(command) = &wait.until {
+            println!("until: {command}");
         }
+        println!("next look: {}", board::clock(wait.next));
     }
-    let tickets = team.tickets();
-    if !tickets.is_empty() {
-        println!("open tickets:");
-    }
-    for ticket in tickets {
-        println!("  {}: {}", ticket.head(), ticket.title);
-    }
-    let costs = team.costs(&team.entries(), &cards)?;
-    let total: f64 = costs.iter().map(|c| c.1).sum();
-    if total > 0.0 {
-        println!("total of all sessions: {}", aic(total));
-        for (name, credits) in costs {
-            println!("  {name}: {}", aic(credits));
-        }
-    }
+    let used = project.credits(&ticket.number);
+    println!("credits: {}", credits::aic(used));
     Ok(())
 }
+fn log(project: &Project, count: usize) {
+    let entries = project.entries();
+    for e in &entries[entries.len().saturating_sub(count)..] {
+        let text = e.text.trim().replace('\n', "\n  ");
+        let colon = if text.is_empty() { "" } else { ": " };
+        println!(
+            "{} {} {}{colon}{text}",
+            board::clock(e.at),
+            e.ticket,
+            e.what
+        );
+    }
+}
+fn stop(project: &Project) -> Result<&'static str> {
+    let Some(session) = Session::find(project)? else {
+        return Ok("The queue is closed already.");
+    };
+    // The list ends first, so that it does not open the sessions again.
+    for pane in session.panes()?.iter().filter(|p| p.name == tmux::LIST) {
+        tmux::close(pane)?;
+    }
+    if let Some(session) = Session::find(project)? {
+        for pane in session.panes()? {
+            tmux::close(&pane)?;
+        }
+    }
+    Ok("The queue is closed. Open tickets continue at the next start.")
+}
 
-fn execute() -> Result<()> {
+fn execute() -> Result<i32> {
     let action = match Cli::parse().action {
-        None => return open(),
+        None => return open().map(|()| 0),
         Some(Action::Init) => {
             init()?;
-            println!("\n{WARNING}\n\nOpen the team with `brigade`.");
-            return Ok(());
+            println!("\n{WARNING}\n\nOpen the queue with `brigade`.");
+            return Ok(0);
         }
         Some(action) => action,
     };
-    let team = Team::find()?.context("no team here; create one with `brigade init`")?;
+    let project = Project::find()?.context("prepare this folder first with `brigade init`")?;
     match action {
         Action::Init => unreachable!("handled above"),
-        Action::List => list(&team)?,
-        Action::Start {
-            agent,
-            work,
-            model,
-            at,
-            again,
-        } => {
-            let order = Start {
-                agent: &agent,
-                work: &text(work)?,
-                model,
-                at: at.as_deref(),
-                again,
-            };
-            println!("{}", team.start(order)?);
+        Action::Up => {
+            project.settings()?;
+            Session::open(&project, false)?;
+            println!("The queue works. `brigade` shows it.");
         }
-        Action::Send {
-            to,
-            message,
-            no_answer,
-        } => {
-            let kind = if no_answer { Kind::Info } else { Kind::Message };
-            println!("{}", team.send(&to, &text(message)?, kind)?);
-        }
-        Action::Read { agent } => {
-            team.agent(&agent)?;
-            let session = Session::find(&team)?.context("the team is not open; run `brigade`")?;
-            let panes = session.panes()?;
-            let pane = panes.iter().find(|p| p.agent == agent);
-            let pane = pane.with_context(|| format!("{agent} is not open"))?;
-            println!("{}", tmux::readable(&tmux::screen(pane)?));
-        }
-        Action::Stop { all: true, .. } => println!("{}", team.stop_all()?),
-        Action::Stop { agent, .. } => {
-            println!("{}", team.stop(&agent.unwrap_or_default())?)
-        }
-        Action::Log { count } => {
-            let entries = team.entries();
-            for e in &entries[entries.len().saturating_sub(count)..] {
-                let time = watch::clock(e.at);
-                match e.kind {
-                    Kind::Work => println!("{time} {} started {}:", e.from, e.to),
-                    Kind::Message | Kind::Info => println!("{time} {} to {}:", e.from, e.to),
-                    Kind::Silent => println!("{time} Brigade to {}:", e.to),
-                    Kind::Stop if e.from == e.to => println!("{time} {} ended:", e.to),
-                    Kind::Stop => println!("{time} {} stopped {}:", e.from, e.to),
-                }
-                let text = if e.kind == Kind::Silent {
-                    format!("{} {}", e.from, e.text)
-                } else {
-                    e.text.clone()
-                };
-                if !text.is_empty() {
-                    println!("  {}", text.trim().replace('\n', "\n  "));
-                }
+        Action::Add(add) => {
+            let own = Project::own_ticket().ok();
+            // An agent can find new work, but only the user decides about it.
+            let draft = add.draft || own.is_some();
+            let here = own.and_then(|n| project.ticket(&n).ok()).map(|t| t.folder);
+            let ticket = project.add(New {
+                text: text(add.text)?,
+                folder: add.folder.or(here),
+                after: numbers(&add.after.unwrap_or_default()),
+                first: add.first,
+                draft,
+                direct: add.no_checkout,
+                model: add.model,
+            })?;
+            let (number, title) = (ticket.number, ticket.title);
+            println!(
+                "{} {number}: {title}",
+                if draft { "Draft" } else { "Added" }
+            );
+            if Session::find(&project)?.is_none() {
+                println!("The queue is closed. `brigade` opens it, and then the work starts.");
             }
         }
-        Action::RunAgent { name } => team.run_agent(&name)?,
-        Action::Watch => watch::watch(&team)?,
-        Action::ShowTicket { number } => team.show_ticket(&number)?,
+        Action::List { all } => {
+            println!("{}", list(&project, if all { usize::MAX } else { 5 })?);
+        }
+        Action::Show { ticket } => show(&project, &ticket)?,
+        Action::Answer { ticket, text: own } => {
+            let own = own.map(text).transpose()?.unwrap_or_default();
+            println!("{}", project.answer(&ticket, &own)?);
+        }
+        Action::Tell { ticket, text: own } => println!("{}", project.tell(&ticket, &text(own)?)?),
+        Action::Ready { tickets } => {
+            for ticket in tickets {
+                println!("{}", project.ready(&ticket)?);
+            }
+        }
+        Action::Hold { ticket } => println!("{}", project.hold(&ticket)?),
+        Action::Drop { ticket } => println!("{}", project.drop_ticket(&ticket)?),
+        Action::Stop => println!("{}", stop(&project)?),
+        Action::Log { count } => log(&project, count),
+        Action::Done { summary } => {
+            println!(
+                "{}",
+                project.finish(&Project::own_ticket()?, &text(summary)?)?
+            );
+        }
+        Action::Ask {
+            question,
+            recommend,
+        } => {
+            let question = Question {
+                text: text(question)?,
+                recommend,
+                about: About::Work,
+            };
+            println!("{}", project.ask(&Project::own_ticket()?, question)?);
+        }
+        Action::Wait {
+            reason,
+            until,
+            time,
+            every,
+        } => {
+            let first = time.or(every).unwrap_or_else(|| report::pause(0));
+            let wait = Wait {
+                reason,
+                until,
+                every,
+                since: now(),
+                next: now() + first,
+                tries: 0,
+                copilot: false,
+            };
+            println!("{}", project.wait(&Project::own_ticket()?, wait)?);
+        }
+        Action::Lock { name, command } => {
+            let number = Project::own_ticket().ok();
+            let _busy = number.as_ref().map(|n| project.busy(n)).transpose()?;
+            let who = number.map_or("The user".into(), |n| format!("Ticket {n}"));
+            return project.with_lock(&name, &who, &command);
+        }
+        Action::RunAgent { name } => project.run_agent(&name)?,
+        Action::Watch => watch::watch(&project)?,
+        Action::Page { number } => project.show_page(&number)?,
     }
-    Ok(())
+    Ok(0)
 }

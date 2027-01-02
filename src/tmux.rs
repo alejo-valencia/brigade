@@ -1,5 +1,8 @@
-//! Each agent is a normal program in its own tmux window. tmux knows which agents are open.
-use crate::team::{Team, MAIN};
+//! Each session is a normal program in its own tmux window. tmux knows which ones are open.
+use crate::{
+    project::{Project, MAIN},
+    tickets::Ticket,
+};
 use anyhow::{ensure, Context, Result};
 use std::{
     fs,
@@ -13,11 +16,6 @@ use std::{
 /// The sign at the start of Copilot's input line, and the start of the line above it. Copilot draws
 /// the second style when it knows the colors of the terminal.
 const PROMPTS: [(&str, &str); 2] = [("❯", "─"), ("┃", "╻")];
-/// The title of a question form of Copilot.
-const FORM: &str = "Copilot needs information.";
-/// If nobody pressed a key for this number of seconds, nobody answers a form.
-const LEFT: i64 = 300;
-const CLOSED: &str = "Automatic note: nobody is at the terminal, so your form is closed. Do not guess the answers. Write the open questions in the ticket, or in your answer if there is no ticket. Then continue with your other work.\n\n";
 
 pub fn now() -> i64 {
     let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -48,36 +46,38 @@ pub fn tmux(args: &[&str]) -> Result<String> {
     run(args, "")
 }
 
-/// The terminal of one agent.
-#[derive(Clone, Debug)]
+/// The terminal of one ticket, of the user's session, or of the list.
+#[derive(Clone, Debug, Default)]
 pub struct Pane {
     pub id: String,
-    pub agent: String,
+    /// The number of its ticket, `main` or `:list`.
+    pub name: String,
     /// The number that opens its window: the tmux prefix, then this number.
     pub window: String,
+    pub pid: String,
     /// Seconds since its program last wrote to the screen.
     pub quiet: i64,
     /// Its program ended with an error. The screen shows why.
     pub failed: bool,
     /// The installation of Brigade that opened it.
-    build: String,
+    pub build: String,
 }
-/// A terminal that shows the team.
+/// A terminal that shows the workspace.
 pub struct Client {
     pub name: String,
     pub width: usize,
     pub height: usize,
     active: i64,
 }
-/// The tmux session of one team.
+/// The tmux session of one workspace.
 pub struct Session {
     pub name: String,
 }
 impl Session {
-    pub fn find(team: &Team) -> Result<Option<Self>> {
+    pub fn find(project: &Project) -> Result<Option<Self>> {
         // tmux reports an error if it has no session at all.
         let list = tmux(&["list-sessions", "-F", "#{@brigade}\t#{session_name}"]);
-        let root = team.root.to_string_lossy();
+        let root = project.root.to_string_lossy();
         Ok(list.unwrap_or_default().lines().find_map(|line| {
             let (owner, name) = line.split_once('\t')?;
             (owner == root).then(|| Self { name: name.into() })
@@ -85,110 +85,137 @@ impl Session {
     }
     pub fn panes(&self) -> Result<Vec<Pane>> {
         let format =
-            "#{pane_id}\t#{@agent}\t#{window_index}\t#{window_activity}\t#{pane_dead}\t#{@build}";
+            "#{pane_id}\t#{@agent}\t#{window_index}\t#{pane_pid}\t#{window_activity}\t#{pane_dead}\t#{@build}";
         let list = tmux(&["list-panes", "-s", "-t", &self.target(""), "-F", format])?;
         let panes = list.lines().filter_map(|line| {
             let f: Vec<_> = line.split('\t').collect();
-            let [id, agent, window, active, dead, build] = f[..] else {
+            let [id, name, window, pid, active, dead, build] = f[..] else {
                 return None;
             };
             Some(Pane {
                 id: id.into(),
-                agent: agent.into(),
+                name: name.into(),
                 window: window.into(),
+                pid: pid.into(),
                 quiet: now() - active.parse::<i64>().ok()?,
                 failed: dead == "1",
                 build: build.into(),
             })
         });
-        Ok(panes.filter(|p| !p.agent.is_empty()).collect())
+        Ok(panes.filter(|p| !p.name.is_empty()).collect())
     }
-    pub fn pane(&self, agent: &str) -> Result<Option<Pane>> {
+    pub fn pane(&self, name: &str) -> Result<Option<Pane>> {
         let mut panes = self.panes()?.into_iter();
-        Ok(panes.find(|p| p.agent == agent && !p.failed))
+        Ok(panes.find(|p| p.name == name && !p.failed))
     }
     pub fn target(&self, window: &str) -> String {
         format!("={}:{window}", self.name)
     }
-    /// Open the team: the main agent, and the list of agents beside it.
-    pub fn open(team: &Team) -> Result<Self> {
-        let session = match Self::find(team)? {
+    /// Open the workspace: the list, and the user's session beside it. The list does the work of the
+    /// queue, so it is enough on a server.
+    pub fn open(project: &Project, with_main: bool) -> Result<Self> {
+        let session = match Self::find(project)? {
             Some(s) => s,
-            None => Self::create(team)?,
+            None => Self::create(project)?,
         };
         let panes = session.panes()?;
-        let find = |agent: &str| panes.iter().find(|p| p.agent == agent);
-        match (find(MAIN), find(WATCH)) {
-            (Some(main), _) if main.failed => {
-                let args = ["respawn-pane", "-k", "-t", &main.id];
-                launch(team, &args, MAIN, &team.root)?;
-            }
+        let find = |name: &str| panes.iter().find(|p| p.name == name);
+        let root = &project.root;
+        match (find(MAIN), find(LIST)) {
             (Some(main), None) => {
                 let args = ["split-window", "-d", "-h", "-l", "52", "-t", &main.id];
-                launch(team, &args, WATCH, &team.root)?;
-            }
-            (None, Some(list)) => {
-                let args = ["split-window", "-h", "-b", "-t", &list.id];
-                launch(team, &args, MAIN, &team.root)?;
-                // On a narrow terminal, the window of the list has another name.
-                tmux(&["rename-window", "-t", &list.id, MAIN])?;
+                launch(project, &args, LIST, root)?;
             }
             (None, None) => {
-                let args = ["new-window", "-n", MAIN, "-t", &session.target("")];
-                launch(team, &args, MAIN, &team.root)?;
-                return Self::open(team);
+                let args = ["new-window", "-d", "-n", MAIN, "-t", &session.target("0")];
+                launch(project, &args, LIST, root)?;
+                return Self::open(project, with_main);
             }
-            (Some(_), Some(list)) if list.build != build() => {
+            (_, Some(list)) if list.build != build() => {
                 // The list of an older Brigade. A new one does not interrupt the agents.
                 let args = ["respawn-pane", "-k", "-t", &list.id];
-                launch(team, &args, WATCH, &team.root)?;
+                launch(project, &args, LIST, root)?;
             }
             _ => {}
         }
-        session.dress(team)?;
+        match (find(MAIN), find(LIST)) {
+            (Some(main), _) if main.failed && with_main => {
+                let args = ["respawn-pane", "-k", "-t", &main.id];
+                launch(project, &args, MAIN, root)?;
+            }
+            (None, Some(list)) if with_main && list.window == "0" => {
+                let args = ["split-window", "-h", "-b", "-t", &list.id];
+                launch(project, &args, MAIN, root)?;
+            }
+            (None, Some(_)) if with_main => {
+                // On a narrow terminal, the list has a window of its own.
+                let args = ["new-window", "-d", "-n", MAIN, "-t", &session.target("0")];
+                launch(project, &args, MAIN, root)?;
+            }
+            _ => {}
+        }
+        session.dress(project)?;
         Ok(session)
     }
-    fn create(team: &Team) -> Result<Self> {
-        let folder = team.root.file_name().unwrap_or_default().to_string_lossy();
+    fn create(project: &Project) -> Result<Self> {
+        let folder = project.root.file_name().unwrap_or_default();
         let plain = |c: char| if c.is_ascii_alphanumeric() { c } else { '-' };
-        let base = format!("brigade-{}", folder.chars().map(plain).collect::<String>());
+        let folder: String = folder.to_string_lossy().chars().map(plain).collect();
+        let base = format!("brigade-{folder}");
         let taken = tmux(&["list-sessions", "-F", "#{session_name}"]).unwrap_or_default();
         let free = |name: &String| !taken.lines().any(|t| t == name);
         let more = (2..).map(|n| format!("{base}-{n}"));
         let mut names = std::iter::once(base.clone()).chain(more);
         let name = names.find(free).context("name the session")?;
+        let size = ["-x", "190", "-y", "50"];
         let args = [
-            "new-session",
-            "-d",
-            "-x",
-            "190",
-            "-y",
-            "50",
-            "-s",
-            &name,
-            "-n",
-            MAIN,
-        ];
-        launch(team, &args, MAIN, &team.root)?;
+            &["new-session", "-d"][..],
+            &size,
+            &["-s", &name, "-n", MAIN],
+        ]
+        .concat();
+        launch(project, &args, LIST, &project.root)?;
         let session = Self { name };
-        let root = team.root.to_string_lossy();
+        let root = project.root.to_string_lossy();
         let options = [
             ["@brigade", &root],
             // Without the mouse, the scroll wheel puts old prompts into the input line of Copilot.
             ["mouse", "on"],
+            // The number of a window is the number of its ticket.
+            ["renumber-windows", "off"],
         ];
         for [option, value] in options {
             tmux(&["set-option", "-t", &session.target(""), option, value])?;
         }
+        let first = tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &session.target(""),
+            "#{window_index}",
+        ])?;
+        if first != "0" {
+            tmux(&[
+                "move-window",
+                "-s",
+                &session.target(&first),
+                "-t",
+                &session.target("0"),
+            ])?;
+        }
         Ok(session)
     }
-    /// Draw the strip at the top: the brand, the team, and a tab for each window.
-    fn dress(&self, team: &Team) -> Result<()> {
-        let folder = team.root.file_name().unwrap_or_default().to_string_lossy();
+    /// Draw the strip at the top: the brand, the folder, and a tab for each window.
+    fn dress(&self, project: &Project) -> Result<()> {
+        let folder = project
+            .root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
         // These characters have a meaning in a tmux format.
         let folder = folder.replace(['#', ',', '{', '}'], " ");
         let strip = STRIP
-            .replace("{team}", &folder)
+            .replace("{folder}", &folder)
             .replace("{prefix}", &prefix()?);
         let session = self.target("");
         let main = self.pane(MAIN)?.map(|p| p.id);
@@ -211,12 +238,18 @@ impl Session {
         tmux(&args)?;
         Ok(())
     }
-    /// Open a window for an agent. The user stays in the window that is open now.
-    pub fn add(&self, team: &Team, agent: &str, folder: &Path) -> Result<()> {
-        let args = ["new-window", "-d", "-n", agent, "-t", &self.target("")];
-        launch(team, &args, agent, folder)
+    /// Open a window for a ticket. The user stays in the window that is open now.
+    pub fn add(&self, project: &Project, ticket: &Ticket, folder: &Path) -> Result<()> {
+        // A tab has space for a short name only.
+        let mut name: String = ticket.name.chars().take(18).collect();
+        if name.len() < ticket.name.len() {
+            name.truncate(name.rfind('-').unwrap_or(name.len()));
+        }
+        let index = ticket.number.parse::<u32>().unwrap_or(0).to_string();
+        let args = ["new-window", "-d", "-n", &name, "-t", &self.target(&index)];
+        launch(project, &args, &ticket.number, folder)
     }
-    /// Show the team in this terminal.
+    /// Show the workspace in this terminal.
     pub fn attach(&self) -> Result<()> {
         use std::os::unix::process::CommandExt;
         let inside = std::env::var_os("TMUX").is_some();
@@ -248,13 +281,13 @@ impl Session {
     fn away(&self) -> Result<i64> {
         Ok(self.client()?.map_or(i64::MAX, |c| now() - c.active))
     }
-    /// Show a notification on the computer of each person who looks at the team. Many terminals do
-    /// this for the sequence OSC 9, also through SSH. Returns false if nobody looks at the team.
-    pub fn notify(&self, text: &str) -> Result<bool> {
+    /// Show a notification on the computer of each person who looks at the workspace. Many
+    /// terminals do this for the sequence OSC 9, also through SSH.
+    pub fn notify(&self, text: &str) -> Result<()> {
         let person = self.client()?;
-        let list = self.panes()?.into_iter().find(|p| p.agent == WATCH);
+        let list = self.panes()?.into_iter().find(|p| p.name == LIST);
         let Some(list) = list.filter(|_| person.is_some()) else {
-            return Ok(false);
+            return Ok(());
         };
         // tmux sends a text between these marks to the terminal of the person. The list can be in a
         // window that this person does not see now.
@@ -270,25 +303,13 @@ impl Session {
         let line = |c: char| if c.is_control() { ' ' } else { c };
         let text: String = text.chars().map(line).collect();
         fs::write(terminal, format!("\x1bPtmux;\x1b\x1b]9;{text}\x07\x1b\\"))?;
-        Ok(true)
+        Ok(())
     }
     /// Type a message into a terminal. Returns false if it must wait, because a person types there
     /// or answers a question.
     pub fn deliver(&self, terminal: &Pane, text: &str) -> Result<bool> {
         let pane = terminal.id.as_str();
         let before = input(pane)?;
-        let mut text = text.to_owned();
-        if before == Input::Closed && asks(&screen(terminal)?) && self.away()? > LEFT {
-            // The team must not stop because of a question that nobody sees.
-            tmux(&["send-keys", "-t", pane, "Escape"])?;
-            for _ in 0..20 {
-                sleep(Duration::from_millis(200));
-                if input(pane)? != Input::Closed {
-                    text.insert_str(0, CLOSED);
-                    break;
-                }
-            }
-        }
         if before == Input::Draft && self.away()? > 30 {
             // Copilot sets a forgotten draft aside with ctrl+s and gives it back later.
             tmux(&["send-keys", "-t", pane, "C-s"])?;
@@ -319,27 +340,44 @@ impl Session {
         Ok(true)
     }
 }
-/// The agent name of the pane with the list.
-pub const WATCH: &str = ":list";
+/// The name of the pane with the list.
+pub const LIST: &str = ":list";
+/// The number of its own window, if the terminal is narrow. No ticket has this number.
+pub const LIST_WINDOW: &str = "9999";
+
+/// Close the terminal of a session, and wait for its end. Two programs must not write the same
+/// conversation.
+pub fn close(pane: &Pane) -> Result<()> {
+    tmux(&["kill-pane", "-t", &pane.id])?;
+    let Ok(pid) = pane.pid.parse::<libc::pid_t>() else {
+        return Ok(());
+    };
+    for _ in 0..60 {
+        // SAFETY: signal 0 only asks if the process exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            break;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
 
 /// The strip in the language of tmux. A narrow terminal gets only the sign of the brand. The point
 /// of a tab comes from the option `@state` of its window. Colors must be in lower case here.
 const STRIP: &str = concat!(
     "#[align=left]#[bg=#ea580c fg=#111827 bold] ⬢ #{?#{e|<:#{client_width},80},,Brigade }",
-    "#[default]#{?#{e|<:#{client_width},80},,#[bold]  {team}  }#[default] ",
+    "#[default]#{?#{e|<:#{client_width},80},,#[bold]  {folder}  }#[default] ",
     "#[list=on]#[list=left-marker]< #[list=right-marker] >#[list=on]",
-    "#{W:#[range=window|#{window_index} fg=#9ca3af] #{window_index} ",
+    "#{W:#[range=window|#{window_index} fg=#9ca3af] #{?#{==:#{window_index},9999},,#{window_index} }",
     "#[fg=#f3f4f6]#{window_name}#{?#{==:#{@state},working},#[fg=#3fb950] ●,",
-    "#{?#{==:#{@state},asks},#[fg=#e2aa29] ●,",
-    "#{?#{==:#{@state},failed},#[fg=#f85149] ●,#{?#{==:#{@state},idle},#[fg=#9ca3af] ○,}}}}",
+    "#{?#{==:#{@state},asks},#[fg=#e2aa29] ●,}}",
     " #[norange default],",
-    "#[range=window|#{window_index} list=focus bg=#f3f4f6 fg=#111827 bold] #{window_index} ",
+    "#[range=window|#{window_index} list=focus bg=#f3f4f6 fg=#111827 bold] ",
+    "#{?#{==:#{window_index},9999},,#{window_index} }",
     "#{window_name}#{?#{==:#{@state},working},#[fg=#1a7f37] ●,",
-    "#{?#{==:#{@state},asks},#[fg=#9a6700] ●,",
-    "#{?#{==:#{@state},failed},#[fg=#cf222e] ●,#{?#{==:#{@state},idle},#[fg=#4b5563] ○,}}}}",
+    "#{?#{==:#{@state},asks},#[fg=#9a6700] ●,}}",
     " #[norange list=on default]}#[nolist align=right]",
-    "#{?@waits,#[bg=#e2aa29 fg=#111827] #{@waits} #{?#{e|<:#{client_width},80},,",
-    "#{?#{==:#{@waits},1},ticket,tickets} }#{?#{==:#{@waits},1},waits,wait}",
+    "#{?@asks,#[bg=#e2aa29 fg=#111827] #{@asks} #{?#{==:#{@asks},1},question,questions}",
     "#{?#{e|<:#{client_width},80},, for you} #[default],}",
     "#{?#{e|<:#{client_width},100},,#[bold]  {prefix} d#[nobold fg=#9ca3af] leave  }",
 );
@@ -355,14 +393,15 @@ fn build() -> String {
     time.unwrap_or_default().as_nanos().to_string()
 }
 
-/// Start `brigade` for one agent with a tmux command that creates a pane.
-fn launch(team: &Team, create: &[&str], agent: &str, folder: &Path) -> Result<()> {
+/// Start `brigade` for a ticket, the user's session or the list, with a tmux command that creates a
+/// pane.
+fn launch(project: &Project, create: &[&str], name: &str, folder: &Path) -> Result<()> {
     let program = std::env::current_exe()?;
     let program = program.to_string_lossy();
     let path = std::env::var("PATH").unwrap_or_default();
     let (path, root) = (
         format!("PATH={path}"),
-        format!("BRIGADE_ROOT={}", team.root.display()),
+        format!("BRIGADE_ROOT={}", project.root.display()),
     );
     let folder = folder.to_string_lossy();
     let mut args = create.to_vec();
@@ -371,8 +410,8 @@ fn launch(team: &Team, create: &[&str], agent: &str, folder: &Path) -> Result<()
         args.extend(["-P", "-F", "#{pane_id}"]);
     }
     args.push(&program);
-    match agent {
-        WATCH => args.push("watch"),
+    match name {
+        LIST => args.push("watch"),
         name => args.extend(["run-agent", name]),
     }
     let new = tmux(&args)?;
@@ -380,15 +419,8 @@ fn launch(team: &Team, create: &[&str], agent: &str, folder: &Path) -> Result<()
     let id = create.last().filter(|_| new.is_empty()).copied();
     let id = id.unwrap_or(&new);
     let set = ["set-option", "-p", "-t", id];
-    tmux(
-        &[
-            &set[..],
-            &["@agent", agent, ";"],
-            &set,
-            &["@build", &build()],
-        ]
-        .concat(),
-    )?;
+    let marks = [&["@agent", name, ";"][..], &set, &["@build", &build()]];
+    tmux(&[&set[..], &marks.concat()].concat())?;
     Ok(())
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -442,10 +474,6 @@ fn input_area(screen: &[String]) -> Option<(usize, &str)> {
     };
     (1..screen.len()).rev().find_map(find)
 }
-/// A question form of Copilot is open.
-pub fn asks(screen: &[String]) -> bool {
-    input_area(screen).is_none() && screen.iter().any(|l| l.trim() == FORM)
-}
 /// The part of a screen that is worth reading, without frames and the input area.
 pub fn readable(screen: &[String]) -> String {
     let frame = |c: char| c == ' ' || ('\u{2500}'..='\u{259f}').contains(&c);
@@ -477,10 +505,6 @@ mod tests {
             readable(&normal),
             "Tip\n❯ Message from main:\nBuild it\n● Ran 2 commands\nDone."
         );
-        assert!(!asks(&lines(&format!(" {FORM}\n Done.\n─────\n❯\n─────"))));
-        assert!(asks(&lines(&format!(
-            "─────\n {FORM}\n Roles:\n ❯ ✓ developer\n esc cancel\n─────"
-        ))));
         // A question has no input line. All of its text is important.
         let question = lines("╭────╮\n│ Do you agree? │\n│ ❯ 1. Yes │\n╰────╯");
         assert_eq!(readable(&question), "Do you agree?\n❯ 1. Yes");

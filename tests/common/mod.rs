@@ -27,6 +27,9 @@ impl Stage {
             fs::create_dir(stage.path(folder)).unwrap();
         }
         stage.program("copilot", copilot);
+        // The notifications of macOS.
+        let note = "#!/bin/bash\nprintf '%s\\n' \"${@: -1}\" >> \"$(dirname \"$0\")/shown\"\n";
+        stage.program("osascript", note);
         for repo in ["web", "ios"] {
             let folder = stage.root.join(repo);
             fs::create_dir_all(&folder).unwrap();
@@ -58,7 +61,7 @@ impl Stage {
             "TMUX",
             "TMUX_PANE",
             "BRIGADE_ROOT",
-            "BRIGADE_AGENT",
+            "BRIGADE_TICKET",
             "GIT_CONFIG_COUNT",
         ] {
             command.env_remove(name);
@@ -69,15 +72,16 @@ impl Stage {
             .env("TMUX_TMPDIR", self.path("tmux"))
             // Older versions of tmux do not tell the programs in it that the terminal has all colors.
             .env("COLORTERM", "truecolor")
-            .env("BRIGADE_PATIENCE", "3")
+            .env("BRIGADE_PATIENCE", "6")
+            .env("BRIGADE_MINUTE", "1")
             .current_dir(&self.root);
         command
     }
-    /// Run `brigade` as an agent, or as the user.
+    /// Run `brigade` as the agent of a ticket, or as the user.
     pub fn run(&self, who: &str, args: &[&str]) -> Output {
         let mut command = self.command(env!("CARGO_BIN_EXE_brigade"));
         if who != "user" {
-            command.env("BRIGADE_AGENT", who);
+            command.env("BRIGADE_TICKET", who);
         }
         command.args(args).output().unwrap()
     }
@@ -131,7 +135,7 @@ impl Stage {
             self.person(&["paste-buffer", flags, "-b", "mouse"]);
         }
     }
-    pub fn person_opens_the_team(&self) {
+    pub fn person_opens_the_queue(&self) {
         let inner = format!("TMUX_TMPDIR={}", self.path("tmux").display());
         let program = env!("CARGO_BIN_EXE_brigade");
         let run = ["env", "-u", "TMUX", "-u", "TMUX_PANE", &inner, program];
@@ -144,10 +148,11 @@ impl Stage {
     pub fn person_sees(&self, text: &str) -> bool {
         self.person(&["capture-pane", "-p"]).contains(text)
     }
-    pub fn pane(&self, agent: &str) -> String {
+    /// The pane of a ticket, of `main` or of `:list`.
+    pub fn pane(&self, name: &str) -> String {
         let list = self.tmux(&["list-panes", "-a", "-F", "#{@agent} #{pane_id}"]);
         let mut panes = list.lines().filter_map(|l| l.split_once(' '));
-        panes.find(|p| p.0 == agent).unwrap().1.to_owned()
+        panes.find(|p| p.0 == name).unwrap().1.to_owned()
     }
     pub fn file(&self, path: &str) -> String {
         fs::read_to_string(self.root.join(path)).unwrap_or_default()

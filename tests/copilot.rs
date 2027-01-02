@@ -85,7 +85,7 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Vec<Value>>) -> std::io::Result<()
 
 #[test]
 #[ignore = "needs the GitHub Copilot CLI"]
-fn a_team_of_real_copilot_sessions_works_together() {
+fn real_copilot_sessions_work_on_the_queue() {
     let given = std::env::var_os("BRIGADE_TEST_COPILOT").map(PathBuf::from);
     let real = given.unwrap_or_else(|| {
         let folders = std::env::var_os("PATH").unwrap();
@@ -111,18 +111,22 @@ fn a_team_of_real_copilot_sessions_works_together() {
         home.path().display(),
         real.display()
     ));
-    // The last conversation in which an agent received a text.
-    let conversation = |agent: &str, part: &str| {
+    // The last conversation in which the agent of a ticket received a text.
+    let conversation = |ticket: &str, part: &str| {
         let seen = seen.lock().unwrap();
-        let own = format!("You are `{agent}` in a Brigade team");
+        let own = format!("# You do ticket {ticket}");
         let mut all = seen.iter().rev().map(Value::to_string);
         all.find(|c| c.contains(&own) && c.contains(part))
     };
     s.ok("user", &["init"]);
-    fs::write(s.root.join(".brigade/TEAM.md"), "Prices are in cents.\n").unwrap();
+    fs::write(s.root.join(".brigade/RULES.md"), "Prices are in cents.\n").unwrap();
+    let is = |number: &str, state: &str| {
+        let ticket = s.ok("user", &["show", number]);
+        ticket.contains(&format!("\nstate: {state}\n"))
+    };
 
-    // The person opens the team, trusts the folder, and gives the first order.
-    s.person_opens_the_team();
+    // The person opens the queue, trusts the folder, and gives the first order.
+    s.person_opens_the_queue();
     s.until("trust question", || {
         s.person_sees("Do you trust the files in this folder?")
     });
@@ -131,14 +135,14 @@ fn a_team_of_real_copilot_sessions_works_together() {
         let screen = s.tmux(&["capture-pane", "-p", "-t", &s.pane("main")]);
         screen.lines().any(|l| l.trim_end() == "❯")
     });
-    let work = "Add discounts\nDO: echo half > fares.txt && git add . && git commit -qm 'Add discounts'\nDO: sleep 12\nDO: brigade send main 'Done, tests pass'\n";
+    let work = "Add discounts\nDO: echo half > fares.txt && git add . && git commit -qm 'Add discounts'\nDO: sleep 12\nDO: brigade ask 'Which currency?' --recommend Euro\n";
     fs::write(s.path("work.txt"), work).unwrap();
     let order = format!(
-        "DO: brigade start web-dev - < {}",
+        "DO: brigade add --in web - < {}",
         s.path("work.txt").display()
     );
     // From now on, tmux tells the colors of the terminal. So the next sessions draw a colored box
-    // around their input line, as they do when a person looks at the team.
+    // around their input line, as they do when a person looks at them.
     s.tmux(&["set-option", "-g", "window-style", "fg=#d0d7de,bg=#0d1117"]);
     s.person_types(&["-l", &order]);
     thread::sleep(std::time::Duration::from_millis(500));
@@ -147,64 +151,51 @@ fn a_team_of_real_copilot_sessions_works_together() {
     // Brigade answers the trust question for its agents. The rules are a part of the session.
     s.until("commit", || {
         s.branches("web").len() == 2
-            && s.git("web", &["log", "--oneline", "brigade/web-dev.1"])
+            && s.git("web", &["log", "--oneline", "brigade/001-add-discounts"])
                 .contains("discounts")
     });
-    let start = conversation("web-dev", "Message from main").unwrap();
-    assert!(start.contains("Prices are in cents.") && start.contains("Add discounts"));
-    // A busy agent gets a message during its work, with all of its lines.
+    let start = conversation("001", "Ticket 001: Add discounts").unwrap();
+    assert!(start.contains("Prices are in cents."));
+    // A busy agent gets a text during its work, with all of its lines.
     s.ok(
-        "main",
-        &[
-            "send",
-            "web-dev",
-            "The contract changed.\nChildren pay half.",
-        ],
+        "user",
+        &["tell", "1", "The contract changed.\nChildren pay half."],
     );
-    s.until("message in a busy session", || {
-        conversation("web-dev", "Children pay half.").is_some()
+    s.until("text in a busy session", || {
+        conversation("001", "Children pay half.").is_some()
     });
-    let screen = s.tmux(&["capture-pane", "-p", "-t", &s.pane("web-dev")]);
+    let screen = s.tmux(&["capture-pane", "-p", "-t", &s.pane("001")]);
     assert!(screen.contains("\n┃"), "no colored box in {screen}");
-    s.until("report", || {
-        conversation("main", "Done, tests pass").is_some()
-    });
-    assert!(s
-        .ok("main", &["read", "web-dev"])
-        .contains("Children pay half."));
 
-    // Copilot shows a list for a word that starts with @. The message must leave the input line.
-    let last_word = "- Read @web/README.md";
-    s.ok("web-dev", &["send", "main", last_word]);
-    s.until("message with a file name", || {
-        conversation("main", last_word).is_some()
+    // After its question, the session closes. The answer continues it with everything that it knew.
+    s.until("question", || is("1", "asks"));
+    s.until("closed window", || {
+        !s.tmux(&["list-panes", "-a", "-F", "#{@agent}"])
+            .contains("001")
     });
-
-    // A stopped agent continues with everything that it knew.
-    let said = s.ok("main", &["stop", "web-dev"]);
-    assert!(said.contains("brigade/web-dev.1 stays"), "{said}");
     s.ok(
-        "main",
-        &["start", "web-dev", "--continue", "QA found a mistake."],
+        "user",
+        &["answer", "1", "Yen\nDO: brigade done 'Discounts work'"],
     );
-    s.until("continued session", || {
-        conversation("web-dev", "QA found a mistake.")
-            .is_some_and(|c| c.contains("Children pay half."))
-    });
+    s.until("result", || is("1", "done"));
+    assert!(conversation("001", "The user answers your question:")
+        .is_some_and(|c| c.contains("Children pay half.") && c.contains("Yen")));
+    assert_eq!(s.file("web/fares.txt"), "half\n");
 
-    // A form waits for the person. When the person leaves, it closes, and the turn continues.
-    s.person_types(&["-l", "DO: ask_user Which role?"]);
-    thread::sleep(std::time::Duration::from_millis(500));
-    s.person_types(&["Enter"]);
-    s.until("form", || {
-        s.person_sees("Which role?") && s.person_sees("asks you")
+    // Copilot shows a list for a word that starts with @. The text must leave the input line.
+    s.ok("user", &["add", "--in", "web", "Think"]);
+    s.until("second session", || {
+        conversation("002", "Ticket 002: Think").is_some()
     });
-    let said = s.ok("web-dev", &["send", "main", "The mistake is corrected"]);
-    assert_eq!(said, "main gets it when its input line is free.");
-    s.person_types(&["C-b", "d"]);
-    s.until("message after the form", || {
-        conversation("main", "The mistake is corrected")
-            .is_some_and(|c| c.contains("nobody is at the terminal"))
+    let last_word = "- Read @web/README.md";
+    s.ok("user", &["tell", "2", last_word]);
+    s.until("text with a file name", || {
+        conversation("002", last_word).is_some()
     });
-    s.ok("user", &["stop", "--all"]);
+    // It stops without a result, and gets a note.
+    s.until("note", || {
+        conversation("002", "Your turn ended, but this ticket is still open.").is_some()
+    });
+    s.ok("user", &["stop"]);
+    assert!(is("2", "working"));
 }

@@ -256,11 +256,10 @@ fn a_question_costs_nothing_until_the_answer() {
     let ticket = s.ticket("1");
     assert!(ticket.contains("## Question\n\nWhich currency?\n\n**Recommended:** Euro\n\n## Answer\n\nEuro\n\n## Result\n\nThe price is visible"), "{ticket}");
     if cfg!(target_os = "macos") {
-        let shown = fs::read_to_string(s.path("bin/shown")).unwrap();
-        assert_eq!(
-            shown,
-            "001 Show the price: Which currency?\nAll tickets are done.\n"
-        );
+        let text = "001 Show the price: Which currency?\nAll tickets are done.\n";
+        s.until("notifications", || {
+            fs::read_to_string(s.path("bin/shown")).unwrap() == text
+        });
     }
 }
 
@@ -561,6 +560,10 @@ fn a_person_opens_the_queue_and_uses_the_list() {
     });
     assert!(s.ticket("1").contains("## Answer\n\nYen, jús\n"));
     assert!(!s.person_sees("question for you"));
+    // The credits of the user's session count too.
+    s.person_types(&["-l", "SAY: Session: 40 AIC used"]);
+    s.person_types(&["Enter"]);
+    s.until("credits", || s.person_sees("total 42.5 AIC"));
     // The next key belongs to the user's session.
     s.person_types(&["-l", "half a sentence"]);
     s.until("draft", || s.person_sees("❯ half a sentence"));

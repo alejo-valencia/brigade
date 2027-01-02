@@ -217,6 +217,13 @@ impl Project {
         fs::write(dir.join("settings.yml"), settings_file(&found)?)?;
         Ok((project, found))
     }
+    /// The folder of a ticket. Some programs show a path such as `/work/.` as it is.
+    pub fn folder(&self, name: &str) -> PathBuf {
+        match name {
+            "." => self.root.clone(),
+            name => self.root.join(name),
+        }
+    }
     /// Each ticket, and the session of the user, has a folder for the files of Brigade.
     pub fn run_dir(&self, name: &str) -> PathBuf {
         self.dir.join("run").join(name)

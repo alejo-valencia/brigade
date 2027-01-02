@@ -135,16 +135,15 @@ impl Watch<'_> {
             let screen = pane.as_ref().map(tmux::screen).transpose();
             let mut run = self.project.run(number);
             let shown = screen.as_ref().ok().and_then(|s| on_screen(s.as_ref()?));
-            let new = shown.filter(|shown| *shown > run.credits + 0.05);
             let ended = pane.is_none() && self.project.run_dir(number).join("usage.json").exists();
-            if new.is_some() || ended {
+            if ended {
                 let _guard = self.project.guard()?;
                 run = self.project.run(number);
-                run.credits = run.credits.max(new.unwrap_or_default());
-                if ended {
-                    self.project.settle(number, &mut run);
-                }
+                self.project.settle(number, &mut run);
                 self.project.save(number, &run)?;
+            } else if shown.is_some_and(|shown| shown > run.credits) {
+                self.project.count(number, shown)?;
+                run = self.project.run(number);
             }
             Ok(Seen {
                 busy: pane.is_some() && self.project.is_busy(number),
@@ -351,6 +350,7 @@ impl Watch<'_> {
         }
         if let Some(main) = &self.main {
             let screen = tmux::screen(main)?;
+            self.project.count(MAIN, on_screen(&screen))?;
             let has = |text: &str| screen.iter().any(|l| l.contains(text));
             let state = if has(BUSY) {
                 "working"

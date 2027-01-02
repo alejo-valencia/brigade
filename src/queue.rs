@@ -74,6 +74,10 @@ impl Seen {
     fn started(&self) -> bool {
         !self.run.conversation.is_empty()
     }
+    /// Copilot refuses to open a conversation that used all of its credits.
+    fn spent(&self) -> bool {
+        self.started() && self.run.credits.ceil() >= f64::from(self.run.limit)
+    }
     /// It works, and its window is open.
     fn active(&self) -> bool {
         self.ticket.state == State::Working && self.pane.is_some()
@@ -87,6 +91,7 @@ impl Seen {
                 State::Working if self.run.crashes >= MOST_CRASHES => Step::Trouble(format!(
                     "The session of this ticket ended {MOST_CRASHES} times immediately after its start."
                 )),
+                State::Working | State::Ready if self.spent() => Step::Limit,
                 State::Waits if self.run.wait.as_ref().is_none_or(|w| now >= w.next) => Step::Look,
                 State::Done | State::Dropped if self.run.checkout.is_some() => Step::Free,
                 _ => Step::Nothing,
@@ -155,6 +160,7 @@ pub fn next(all: &[Seen], slots: usize) -> Vec<String> {
     });
     let can = |s: &&Seen| {
         s.pane.is_none()
+            && !s.spent()
             && match s.ticket.state {
                 State::Working => s.run.crashes < MOST_CRASHES,
                 State::Ready if s.started() => true,
@@ -217,6 +223,7 @@ mod tests {
         seen.ticket.number = number.into();
         seen.ticket.state = state;
         seen.ticket.folder = ".".into();
+        seen.run.limit = 100;
         seen
     }
     /// A ticket with a session that wrote nothing for some seconds.
@@ -332,8 +339,15 @@ mod tests {
         let old = format!("{screen}\n").replace("─────\n❯", "a\nb\nc\nd\ne\nf\n─────\n❯");
         let old = open("001", State::Working, 6, &old);
         assert_eq!(old.step(0, 60), Step::Nothing);
-        let limit = open("001", State::Working, 1, " Session limit reached\n ❯ Add");
+        let mut limit = open("001", State::Working, 1, " Session limit reached\n ❯ Add");
         assert_eq!(limit.step(0, 60), Step::Limit);
+        // After an answer or a crash, it has no window, and Copilot would refuse to continue.
+        limit.ticket.state = State::Ready;
+        limit.pane = None;
+        assert_eq!(next(&[limit.clone()], 3), ["001"]);
+        limit.run.credits = 99.2;
+        assert_eq!(limit.step(0, 60), Step::Limit);
+        assert!(next(&[limit], 3).is_empty());
     }
 
     #[test]

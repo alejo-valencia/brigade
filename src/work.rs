@@ -124,6 +124,17 @@ impl Project {
         run.credits = run.credits.max(total);
         fs::remove_file(file).is_ok()
     }
+    /// Remember the credits that the screen of an open session shows.
+    pub fn count(&self, name: &str, shown: Option<f64>) -> Result<()> {
+        let Some(shown) = shown else { return Ok(()) };
+        if shown > self.run(name).credits {
+            let _guard = self.guard()?;
+            let mut run = self.run(name);
+            run.credits = run.credits.max(shown);
+            self.save(name, &run)?;
+        }
+        Ok(())
+    }
     /// The next session of the user starts a new conversation.
     pub fn forget_conversation(&self) -> Result<()> {
         let _guard = self.guard()?;
@@ -138,7 +149,7 @@ impl Project {
     }
     /// The place of a new ticket: a checkout of its own, or the folder itself.
     fn prepare(&self, ticket: &Ticket) -> Result<Run> {
-        let folder = self.root.join(&ticket.folder);
+        let folder = self.folder(&ticket.folder);
         ensure!(folder.is_dir(), "there is no folder {}", folder.display());
         let settings = self.settings()?;
         let mut run = Run {

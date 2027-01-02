@@ -17,11 +17,11 @@ Decide small things yourself, and write them in your result. Ask only if a wrong
 
 - `brigade done "<summary>"`: closes the ticket. It tests your commits on top of the newest state of the branch, and merges them. If this fails, you get the reason: correct it, and run the command again. The first line of the summary says in one sentence what is different now, for the user. Then write how you checked it, what you decided, and what is open. The agent of the next ticket reads it too.
 - `brigade ask "<question>" --recommend "<your answer>"`: asks the user. Ask everything in one question, and give the facts that the user needs to decide, because the user did not see your work.
-- `brigade wait "<reason>" --until "<command>"`: if something outside is not ready, for example a service, a limit or the end of a long job. You continue when the shell command succeeds. For a fixed time, use `--for 30m`.
+- `brigade wait "<reason>" --until "<command>"`: if something outside is not ready, for example a service, a limit or a long job. You continue when the shell command succeeds. For a fixed time, use `--for 30m`. Do this at once for each wait of more than two minutes, and do not wait in a script of your own: other tickets need your place. First do what does not need the outside part.
 - `brigade lock <name> -- <command>`: runs a command while no other agent uses the same thing, for example a test database, a port, a simulator or a server. Use the names from the rules below.
 - `brigade add "<title>"`: for a problem that you find outside your ticket. It becomes a draft, and the user decides. Do not correct it yourself.
 - `brigade list` and `brigade show <ticket>`: the other tickets.
 
 For a long text, use `-` and a here-document: `brigade done - <<'EOF'`.
 
-After `done`, `ask` or `wait`, end your turn. Your session closes, and after an answer or a wait it continues with everything that you know. Do not look again and again for something that is not ready. Do not merge, push or publish yourself, unless the ticket or a rule says so.
+After `done`, `ask` or `wait`, end your turn. Your session closes, and after an answer or a wait it continues with everything that you know. Do not merge, push or publish yourself, unless the ticket or a rule says so.
